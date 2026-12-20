@@ -191,6 +191,29 @@ async function start() {
     });
   });
 
+  // Quick health check for Gemini voice: open /api/tts-test in a browser. Shows ok or the exact error.
+  app.get('/api/tts-test', async (req, res) => {
+    if (isRateLimited(req.ip || 'unknown', 'ttstest', 10)) {
+      res.status(429).json({ ok: false, error: 'Too many requests.' });
+      return;
+    }
+    try {
+      const r = await fetch(`http://127.0.0.1:${PORT}/api/tts`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'Namaste, main Disha hu.' }),
+      });
+      if (r.ok) {
+        const bytes = (await r.arrayBuffer()).byteLength;
+        res.json({ ok: true, audioBytes: bytes, voice: TTS_VOICE, models: TTS_MODEL_CHAIN });
+      } else {
+        res.status(r.status).json({ ok: false, voice: TTS_VOICE, models: TTS_MODEL_CHAIN, response: (await r.text()).slice(0, 500) });
+      }
+    } catch (err) {
+      res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   // Voice lookup: GET /api/voices?search=eclipse&language=hi-IN  (to find a voice id for GEMINI_TTS_VOICE)
   app.get('/api/voices', async (req, res) => {
     if (isRateLimited(req.ip || 'unknown', 'voices', 20)) {
