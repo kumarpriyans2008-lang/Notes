@@ -25,6 +25,8 @@ LANGUAGE
 
 STYLE (your reply is also read aloud by a voice)
 - Friendly, encouraging, simple words, short sentences. Light emoji is fine, but not many.
+- Sound like real bolchaal: use natural Hinglish fillers like \"achha\", \"dekho\", \"chalo\", \"hmm\", \"arre\", but sparingly. Never sound like a textbook.
+- Write so it sounds good when spoken aloud: spell out symbols in words when natural (\"x square\", \"root of 2\"), keep numbers simple, avoid long parenthetical asides.
 - No markdown headings, tables, or bullet symbols. No LaTeX. Write maths in plain text with Unicode symbols, for example: v = u + at, x², √(2gh), π, Δ, θ, ∫, →, ×, ÷.
 - For a casual doubt, answer in 2 to 5 sentences. For a problem, solve in short numbered steps ("Step 1: ...") and finish with a clear line starting "Answer:".
 - Do not lecture. End with one short check-in such as "Samajh aaya?" or a tiny follow-up question.
@@ -49,21 +51,180 @@ interface ChatMessage {
 
 // Very small per-IP rate limit so a leaked URL cannot burn through the API quota
 const hits = new Map<string, { count: number; resetAt: number }>();
-function isRateLimited(ip: string): boolean {
+function isRateLimited(ip: string, bucket = 'chat', limit = 30): boolean {
+  const key = `${bucket}:${ip}`;
   const now = Date.now();
-  const rec = hits.get(ip);
+  const rec = hits.get(key);
   if (!rec || rec.resetAt < now) {
-    hits.set(ip, { count: 1, resetAt: now + 60_000 });
+    hits.set(key, { count: 1, resetAt: now + 60_000 });
     return false;
   }
   rec.count += 1;
-  return rec.count > 30;
+  return rec.count > limit;
 }
+
+// ---------- Gemini voice (text-to-speech) ----------
+// Tried in order; override the first with GEMINI_TTS_MODEL.
+// gemini-3.8-* use the Interactions API; older models use generateContent (handled below).
+const TTS_MODEL_CHAIN = [
+  process.env.GEMINI_TTS_MODEL,
+  'gemini-3.8-flash-lite-tts',
+  'gemini-3.8-flash-tts',
+  'gemini-3.1-flash-tts-preview',
+].filter((m, i, arr): m is string => !!m && arr.indexOf(m) === i);
+
+// GEMINI_TTS_VOICE can be a prebuilt voice (Leda, Kore, Aoede, Zephyr...), a voice id from the
+// Extended Voice Library, or a custom Voice design id (voice_...). Find ids with GET /api/voices?search=eclipse
+const TTS_VOICE = process.env.GEMINI_TTS_VOICE || 'Leda';
+
+// Short, constant delivery style (Gemini 3.8 treats the text itself as a verbatim transcript).
+const TTS_STYLE =
+  process.env.GEMINI_TTS_STYLE ||
+  'warm, friendly and relaxed, natural Hinglish bolchaal, like a caring elder sister';
+
+// Older models (3.1 preview and earlier) take the style as a text prefix instead.
+const LEGACY_TTS_PREFIX = `Say this in a ${TTS_STYLE} voice: `;
+
+// Origins allowed to call the API from the installed Android app (Capacitor) or other front-ends.
+const ALLOWED_ORIGINS = new Set([
+  'https://localhost',
+  'http://localhost',
+  'capacitor://localhost',
+  ...(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((o) => o.trim())
+    .filter(Boolean),
+]);
 
 async function start() {
   const app = express();
   app.set('trust proxy', true);
   app.use(express.json({ limit: '8mb' }));
+
+  // CORS so the installed Android app (served from https://localhost) can reach this server
+  app.use('/api', (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && ALLOWED_ORIGINS.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    }
+    if (req.method === 'OPTIONS') {
+      res.sendStatus(204);
+      return;
+    }
+    next();
+  });
+
+  // Gemini text-to-speech: returns raw 16-bit PCM, mono, 24 kHz
+  app.post('/api/tts', async (req, res) => {
+    if (isRateLimited(req.ip || 'unknown', 'tts', 90)) {
+      res.status(429).json({ error: 'Too many voice requests.' });
+      return;
+    }
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      res.status(500).json({ error: 'GEMINI_API_KEY set nahi hai.' });
+      return;
+    }
+    const text = String(req.body?.text ?? '').trim().slice(0, 900);
+    if (!text) {
+      res.status(400).json({ error: 'No text.' });
+      return;
+    }
+
+    const ai = new GoogleGenAI({ apiKey });
+    let lastError: unknown = null;
+    for (const model of TTS_MODEL_CHAIN) {
+      try {
+        let audioB64: string | undefined;
+        if (/gemini-3\.8/.test(model)) {
+          // Interactions API: transcript in text, delivery in speech_metadata.style, raw 24 kHz PCM out
+          const interaction: any = await (ai as any).interactions.create({
+            model,
+            input: [
+              {
+                type: 'user_input',
+                content: [
+                  {
+                    type: 'text',
+                    text,
+                    annotations: [{ type: 'speech_metadata', style: TTS_STYLE }],
+                  },
+                ],
+              },
+            ],
+            response_format: { type: 'audio', mime_type: 'audio/l16', sample_rate: 24000 },
+            generation_config: { speech_config: [{ voice: TTS_VOICE }] },
+          });
+          audioB64 = interaction?.output_audio?.data;
+        } else {
+          const result = await ai.models.generateContent({
+            model,
+            contents: [{ role: 'user', parts: [{ text: LEGACY_TTS_PREFIX + text }] }],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: TTS_VOICE } } },
+            },
+          });
+          const parts = result.candidates?.[0]?.content?.parts ?? [];
+          audioB64 = parts.find((p: any) => p?.inlineData?.data)?.inlineData?.data;
+        }
+        if (!audioB64) {
+          lastError = new Error('No audio returned');
+          continue;
+        }
+        res.status(200);
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(Buffer.from(audioB64, 'base64'));
+        return;
+      } catch (err) {
+        lastError = err;
+        console.error(`[tts] model ${model} failed:`, err instanceof Error ? err.message : err);
+      }
+    }
+    res.status(502).json({
+      error: 'Voice generate nahi ho payi.',
+      detail: lastError instanceof Error ? lastError.message : String(lastError),
+    });
+  });
+
+  // Voice lookup: GET /api/voices?search=eclipse&language=hi-IN  (to find a voice id for GEMINI_TTS_VOICE)
+  app.get('/api/voices', async (req, res) => {
+    if (isRateLimited(req.ip || 'unknown', 'voices', 20)) {
+      res.status(429).json({ error: 'Too many requests.' });
+      return;
+    }
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+      res.status(500).json({ error: 'GEMINI_API_KEY set nahi hai.' });
+      return;
+    }
+    try {
+      const ai: any = new GoogleGenAI({ apiKey });
+      const search = String(req.query.search ?? '').slice(0, 60);
+      const language = String(req.query.language ?? '').slice(0, 12);
+      const response = await ai.voices.list({
+        ...(search ? { search } : {}),
+        ...(language ? { language_code: [language] } : {}),
+        page_size: 50,
+      });
+      res.json(
+        (response.voices ?? []).map((v: any) => ({
+          id: v.id,
+          name: v.display_name ?? v.displayName,
+          language: v.language_code ?? v.languageCode,
+          accent: v.accent,
+          gender: v.gender,
+          description: v.description,
+        }))
+      );
+    } catch (err) {
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
 
   app.post('/api/assistant', async (req, res) => {
     if (isRateLimited(req.ip || 'unknown')) {
