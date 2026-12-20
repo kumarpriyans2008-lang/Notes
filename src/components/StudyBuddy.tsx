@@ -112,9 +112,24 @@ function pickVoice(): SpeechSynthesisVoice | null {
   if (typeof window === 'undefined' || !window.speechSynthesis) return null;
   const voices = window.speechSynthesis.getVoices();
   if (voices.length === 0) return null;
-  const femaleHint = /female|neerja|heera|veena|kalpana|swara|zira|samantha|google/i;
-  const byLang = (prefix: string) => voices.filter((v) => v.lang.replace('_', '-').startsWith(prefix));
-  for (const prefix of ['hi', 'en-IN', 'en']) {
+  const hindiHint = /hi-in|hindi|neerja|kalpana|lekha|swara/i;
+  const femaleHint = /female|google|samantha|zira/i;
+
+  const byLang = (prefix: string) => voices.filter((v) => v.lang.replace('_', '-').toLowerCase().startsWith(prefix));
+  
+  // Try Hindi voices first
+  const hindiVoices = byLang('hi');
+  if (hindiVoices.length) {
+    return hindiVoices.find((v) => hindiHint.test(v.name) || femaleHint.test(v.name)) || hindiVoices[0];
+  }
+
+  // Try Indian English next
+  const indianVoices = byLang('en-in');
+  if (indianVoices.length) {
+    return indianVoices.find((v) => femaleHint.test(v.name)) || indianVoices[0];
+  }
+
+  for (const prefix of ['en']) {
     const list = byLang(prefix);
     if (list.length) return list.find((v) => femaleHint.test(v.name)) || list[0];
   }
@@ -146,7 +161,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
   const [usePage, setUsePage] = useState(true);
   const [voiceReply, setVoiceReply] = useState(true);
   const [handsFree, setHandsFree] = useState(false);
-  const [lang, setLang] = useState<'en-IN' | 'hi-IN'>('en-IN');
+  const [lang, setLang] = useState<'en-IN' | 'hi-IN'>('hi-IN');
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -213,8 +228,8 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
       } else {
         utter.lang = 'hi-IN';
       }
-      utter.rate = 1.03;
-      utter.pitch = 1.1;
+      utter.rate = 1.0;
+      utter.pitch = 1.0;
       speakingCountRef.current += 1;
       const gen = speechGenRef.current;
       utter.onstart = () => {
@@ -717,7 +732,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
               </button>
             )}
           </form>
-          <p className="hidden sm:block text-[10px] text-center text-slate-400 dark:text-zinc-500 pb-2 -mt-1">
+          <p className="hidden text-[10px] text-center text-slate-400 dark:text-zinc-500 pb-2 -mt-1">
             Shortcuts: A open/close · M mic · Esc stop
           </p>
         </div>

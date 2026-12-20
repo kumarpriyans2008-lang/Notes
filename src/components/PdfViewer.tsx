@@ -8,7 +8,6 @@ import React, {
 } from 'react';
 import { flushSync } from 'react-dom';
 import * as pdfjsLib from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   ArrowLeft,
   Download,
@@ -20,6 +19,7 @@ import {
   MoreHorizontal,
   PenTool,
   Redo2,
+  Sparkles,
   Sun,
   Trash2,
   Type,
@@ -38,7 +38,7 @@ import { buildAnnotatedPdfBytes, triggerBlobDownload } from '../services/pdfExpo
 import { sanitizeId } from '../services/offlineDb';
 import { StudyBuddy, type PageContext } from './StudyBuddy';
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
 
 interface PdfViewerProps {
   file: NoteFileItem;

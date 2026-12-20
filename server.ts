@@ -75,7 +75,7 @@ const TTS_MODEL_CHAIN = [
 
 // GEMINI_TTS_VOICE can be a prebuilt voice (Leda, Kore, Aoede, Zephyr...), a voice id from the
 // Extended Voice Library, or a custom Voice design id (voice_...). Find ids with GET /api/voices?search=eclipse
-const TTS_VOICE = process.env.GEMINI_TTS_VOICE || 'Leda';
+const TTS_VOICE = process.env.GEMINI_TTS_VOICE || 'Eclipse';
 
 // Short, constant delivery style (Gemini 3.8 treats the text itself as a verbatim transcript).
 const TTS_STYLE =

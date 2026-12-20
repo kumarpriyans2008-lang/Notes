@@ -1,5 +1,4 @@
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { AnnotationItem } from '../types';
 
 function hexToRgb(hex: string) {
@@ -134,7 +133,7 @@ export async function sharePdfFile(
 
 export async function extractPdfText(buffer: ArrayBuffer): Promise<string> {
   const pdfjsLib = await import('pdfjs-dist');
-  pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+  pdfjsLib.GlobalWorkerOptions.workerSrc = `https://cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
   const copy = buffer.slice(0);
   const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(copy) });
   try {
