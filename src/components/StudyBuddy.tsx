@@ -86,6 +86,32 @@ const GREETING = 'Is page se kuch bhi pucho — bol ke ya likh ke.';
 const PACE_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
 type VoicePace = (typeof PACE_OPTIONS)[number];
 const PACE_STORAGE_KEY = 'notes_eclipse_voice_pace_v2';
+const ORB_POS_STORAGE_KEY = 'notes_ai_orb_pos';
+const ORB_GROUP_W = 86; // orb (56) + gap (6) + close btn (24)
+const ORB_GROUP_H = 56;
+
+function clampOrbPos(x: number, y: number): { x: number; y: number } {
+  const maxX = Math.max(8, (typeof window !== 'undefined' ? window.innerWidth : 390) - ORB_GROUP_W - 8);
+  const maxY = Math.max(8, (typeof window !== 'undefined' ? window.innerHeight : 844) - ORB_GROUP_H - 8);
+  return {
+    x: Math.round(Math.min(maxX, Math.max(8, x))),
+    y: Math.round(Math.min(maxY, Math.max(8, y))),
+  };
+}
+
+function loadSavedOrbPos(): { x: number; y: number } | null {
+  try {
+    const raw = localStorage.getItem(ORB_POS_STORAGE_KEY);
+    if (!raw) return null;
+    const p = JSON.parse(raw);
+    if (typeof p?.x === 'number' && typeof p?.y === 'number' && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+      return clampOrbPos(p.x, p.y);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
 
 function loadSavedPace(): VoicePace {
   try {
@@ -301,6 +327,8 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
   const [menuOpen, setMenuOpen] = useState(false);
   const [faded, setFaded] = useState(false);
   const [dismissed, setDismissed] = useState(false);
+  const [orbPos, setOrbPos] = useState<{ x: number; y: number } | null>(loadSavedOrbPos);
+  const [draggingOrb, setDraggingOrb] = useState(false);
   const [status, setStatus] = useState<Status>('idle');
   const [messages, setMessages] = useState<Msg[]>([]);
   const [input, setInput] = useState('');
@@ -336,6 +364,16 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
   const audioFallbackTimerRef = useRef(0);
 
   const streamDoneRef = useRef(true);
+  const dragStateRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+  } | null>(null);
+  const suppressOrbClickRef = useRef(false);
+  const orbWrapRef = useRef<HTMLDivElement>(null);
   const messagesRef = useRef<Msg[]>([]);
   messagesRef.current = messages;
   const statusRef = useRef<Status>('idle');
@@ -416,6 +454,15 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
     poke();
     return () => window.clearTimeout(fadeTimerRef.current);
   }, [poke, status, open, input, messages.length, liveState]);
+
+  // Keep a custom-placed AI orb safely inside the viewport if screen rotates or resizes
+  useEffect(() => {
+    const onResize = () => {
+      setOrbPos((prev) => (prev ? clampOrbPos(prev.x, prev.y) : null));
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   // ----- Gemini Eclipse voice output -----
   const finishIfDone = useCallback(() => {
@@ -963,6 +1010,11 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
   const orbBottom = hasDock ? 'bottom-[86px]' : 'bottom-5';
   const cardBottom = hasDock ? 'bottom-[152px]' : 'bottom-[86px]';
 
+  const orbInUpperHalf =
+    orbPos !== null &&
+    typeof window !== 'undefined' &&
+    orbPos.y < window.innerHeight * 0.42;
+
   return (
     <>
       {open && (
@@ -970,7 +1022,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
           onPointerDown={poke}
           onPointerEnter={poke}
           onFocusCapture={poke}
-          className={`fixed ${cardBottom} left-3 right-3 sm:left-auto sm:right-4 sm:w-[410px] z-[45] flex flex-col rounded-[28px] bg-[#0B0B10]/94 backdrop-blur-2xl border border-white/10 shadow-[0_24px_70px_rgba(0,0,0,0.75)] overflow-hidden transition-all duration-700 ${
+          className={`fixed ${orbInUpperHalf ? 'top-[76px]' : cardBottom} left-3 right-3 sm:left-auto sm:right-4 sm:w-[410px] z-[45] flex flex-col rounded-[28px] bg-[#0B0B10]/94 backdrop-blur-2xl border border-white/10 shadow-[0_24px_70px_rgba(0,0,0,0.75)] overflow-hidden transition-all duration-700 ${
             faded ? 'opacity-[0.16]' : 'opacity-100'
           } ${expanded ? 'max-h-[68dvh] h-[520px]' : 'max-h-[46dvh]'}`}
         >
@@ -1146,6 +1198,24 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
                     <span>Mic language</span>
                     <span className="font-semibold text-sky-400">{lang === 'en-IN' ? 'EN' : 'HI'}</span>
                   </button>
+                  {orbPos && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOrbPos(null);
+                        try {
+                          localStorage.removeItem(ORB_POS_STORAGE_KEY);
+                        } catch {
+                          // ignore
+                        }
+                        setMenuOpen(false);
+                      }}
+                      className="w-full flex items-center justify-between px-3 py-2 rounded-xl text-xs text-zinc-200 hover:bg-white/[0.06]"
+                    >
+                      <span>Reset AI position</span>
+                      <span className="text-[10px] text-zinc-400">Corner</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -1478,7 +1548,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
         </div>
       )}
 
-      {/* Ambient Eclipse Floating Orb with Right-Side Cut (Close) Button */}
+      {/* Ambient Eclipse Floating Orb — draggable anywhere on screen, remembers position */}
       {dismissed && !open ? (
         <button
           type="button"
@@ -1496,16 +1566,75 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
         </button>
       ) : (
         <div
-          onPointerDown={poke}
+          ref={orbWrapRef}
           onPointerEnter={poke}
-          className={`fixed right-3.5 ${orbBottom} z-[46] flex items-center gap-1.5`}
+          onPointerDown={(e) => {
+            poke();
+            if ((e.target as HTMLElement).closest('[data-orb-close]')) return;
+            const rect = orbWrapRef.current?.getBoundingClientRect();
+            if (!rect) return;
+            dragStateRef.current = {
+              pointerId: e.pointerId,
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: rect.left,
+              origY: rect.top,
+              moved: false,
+            };
+            suppressOrbClickRef.current = false;
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+          }}
+          onPointerMove={(e) => {
+            const ds = dragStateRef.current;
+            if (!ds || ds.pointerId !== e.pointerId) return;
+            const dx = e.clientX - ds.startX;
+            const dy = e.clientY - ds.startY;
+            if (!ds.moved && Math.hypot(dx, dy) < 8) return;
+            ds.moved = true;
+            setDraggingOrb(true);
+            setOrbPos(clampOrbPos(ds.origX + dx, ds.origY + dy));
+          }}
+          onPointerUp={(e) => {
+            const ds = dragStateRef.current;
+            if (!ds || ds.pointerId !== e.pointerId) return;
+            dragStateRef.current = null;
+            if (ds.moved) {
+              suppressOrbClickRef.current = true;
+              setDraggingOrb(false);
+              const dx = e.clientX - ds.startX;
+              const dy = e.clientY - ds.startY;
+              const finalPos = clampOrbPos(ds.origX + dx, ds.origY + dy);
+              setOrbPos(finalPos);
+              try {
+                localStorage.setItem(ORB_POS_STORAGE_KEY, JSON.stringify(finalPos));
+              } catch {
+                // ignore storage errors
+              }
+              window.setTimeout(() => {
+                suppressOrbClickRef.current = false;
+              }, 80);
+            }
+          }}
+          onPointerCancel={() => {
+            dragStateRef.current = null;
+            setDraggingOrb(false);
+          }}
+          style={orbPos ? { left: orbPos.x, top: orbPos.y } : undefined}
+          className={`fixed z-[46] flex items-center gap-1.5 touch-none select-none ${
+            orbPos ? '' : `right-3.5 ${orbBottom}`
+          } ${draggingOrb ? 'cursor-grabbing scale-105' : 'cursor-grab transition-transform duration-150'}`}
         >
           <EclipseOrb
             status={status}
             open={open}
-            faded={faded}
+            faded={faded && !draggingOrb}
             onPointerEnter={poke}
             onClick={() => {
+              if (suppressOrbClickRef.current) return;
               getVoicePlayer().unlock();
               if (liveState !== 'off') {
                 stopLive();
@@ -1522,6 +1651,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
           />
           <button
             type="button"
+            data-orb-close="true"
             onClick={() => {
               if (open || liveState !== 'off' || status !== 'idle') {
                 closePanel();
@@ -1532,7 +1662,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
             aria-label={open ? 'Close AI' : 'Hide AI'}
             title={open ? 'Close AI' : 'Hide AI'}
             className={`w-6 h-6 rounded-full bg-[#15151f]/95 border border-white/25 text-zinc-200 hover:bg-rose-500 hover:border-rose-400 hover:text-white flex items-center justify-center shadow-[0_4px_14px_rgba(0,0,0,0.65)] transition-all duration-700 active:scale-90 ${
-              faded ? 'opacity-[0.14]' : 'opacity-90'
+              faded && !draggingOrb ? 'opacity-[0.14]' : 'opacity-90'
             }`}
           >
             <X className="w-3.5 h-3.5" />

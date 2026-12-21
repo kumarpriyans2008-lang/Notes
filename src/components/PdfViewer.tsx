@@ -165,12 +165,34 @@ class PdfRenderQueue {
         continue;
       }
       this.activeCount += 1;
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        this.activeCount = Math.max(0, this.activeCount - 1);
+        this.pump();
+      };
+      // Safety net so one heavy/corrupt page can never deadlock the entire viewer
+      const timeoutId = window.setTimeout(() => {
+        if (!settled) {
+          console.warn(`[PdfRenderQueue] page ${job.pageNumber} timed out; releasing slot`);
+          job.resolve();
+          finish();
+        }
+      }, 15_000);
       job
         .run()
-        .then(job.resolve, job.reject)
+        .then(
+          () => {
+            if (!settled) job.resolve();
+          },
+          (err) => {
+            if (!settled) job.reject(err);
+          }
+        )
         .finally(() => {
-          this.activeCount -= 1;
-          this.pump();
+          window.clearTimeout(timeoutId);
+          finish();
         });
     }
   }
@@ -258,23 +280,29 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
     points: NormalizedPoint[];
   }>({ active: false, pointerId: null, points: [] });
 
-  // Activate pages near the viewport (root MUST be the scroll container so rootMargin works properly).
+  // Activate pages near the viewport with generous hysteresis + immediate bounds check so fast
+  // scrollbar scrubbing never leaves visible pages stuck asleep on a spinner.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+    const rr = scrollRoot.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    if (er.bottom >= rr.top - 1400 && er.top <= rr.bottom + 1400) {
+      setActive(true);
+    }
     const nearObserver = new IntersectionObserver(
       (entries) => {
         const last = entries[entries.length - 1];
         if (last?.isIntersecting) setActive(true);
       },
-      { root: scrollRoot, rootMargin: '850px 0px' }
+      { root: scrollRoot, rootMargin: '1400px 0px' }
     );
     const farObserver = new IntersectionObserver(
       (entries) => {
         const last = entries[entries.length - 1];
         if (last && !last.isIntersecting) setActive(false);
       },
-      { root: scrollRoot, rootMargin: '2600px 0px' }
+      { root: scrollRoot, rootMargin: '4200px 0px' }
     );
     nearObserver.observe(el);
     farObserver.observe(el);
@@ -284,14 +312,15 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
     };
   }, [scrollRoot]);
 
-  // Rasterise through the priority queue. Uses direct canvas rendering on initial paint (zero double
-  // allocation) and a detached buffer only when refreshing an already-rendered page (zoom).
+  // Rasterise through the priority queue into a detached offscreen canvas, then atomically copy
+  // to the visible canvas. Prevents PDF.js "same canvas during multiple render()" collisions and
+  // ensures scrolling away and back always fetches a clean page proxy after cleanup().
   useEffect(() => {
     const canvas = pdfCanvasRef.current;
     if (!canvas) return;
 
     if (!active) {
-      if (canvas.width > 1 || hasRenderedRef.current) {
+      if (canvas.width > 0 || hasRenderedRef.current) {
         canvas.width = 0;
         canvas.height = 0;
         hasRenderedRef.current = false;
@@ -305,20 +334,26 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
         } catch {
           // ignore
         }
+        // CRITICAL: drop cleaned-up proxy so returning to this page gets a fresh live proxy
+        pageProxyRef.current = null;
       }
       return;
     }
 
     const renderKey = `${Math.round(availWidth)}_${renderZoom.toFixed(2)}_${retryToken}`;
-    if (hasRenderedRef.current && lastRenderKeyRef.current === renderKey) {
+    if (hasRenderedRef.current && lastRenderKeyRef.current === renderKey && canvas.width > 0) {
       return;
     }
 
     let cancelled = false;
     let renderTask: pdfjsLib.RenderTask | null = null;
+    let retryTimer = 0;
     setRenderFailed(false);
 
-    const drawPage = async (forceLowDpr: boolean) => {
+    const drawPage = async (forceLowDpr: boolean, freshProxy = false) => {
+      if (freshProxy) {
+        pageProxyRef.current = null;
+      }
       const page = pageProxyRef.current ?? (await pdfDoc.getPage(pageNumber));
       pageProxyRef.current = page;
       if (cancelled) return;
@@ -336,35 +371,24 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
       const pxW = Math.max(1, Math.floor(viewport.width));
       const pxH = Math.max(1, Math.floor(viewport.height));
 
-      const target = pdfCanvasRef.current;
-      if (!target || cancelled) return;
-
-      if (!hasRenderedRef.current) {
-        // First paint: render straight into the visible canvas (fast, half the RAM)
-        target.width = pxW;
-        target.height = pxH;
-        renderTask = page.render({ canvas: target, viewport });
+      // Always render onto an isolated offscreen canvas so cancelled/overlapping renders never
+      // collide on the visible DOM canvas or leave a page stuck blank.
+      const off = document.createElement('canvas');
+      off.width = pxW;
+      off.height = pxH;
+      try {
+        renderTask = page.render({ canvas: off, viewport });
         await renderTask.promise;
         if (cancelled) return;
-      } else {
-        // Re-render after zoom: double-buffer so the existing crisp page never flashes blank
-        const off = document.createElement('canvas');
-        off.width = pxW;
-        off.height = pxH;
-        try {
-          renderTask = page.render({ canvas: off, viewport });
-          await renderTask.promise;
-          if (cancelled) return;
-          const t = pdfCanvasRef.current;
-          const tCtx = t?.getContext('2d');
-          if (!t || !tCtx) return;
-          t.width = pxW;
-          t.height = pxH;
-          tCtx.drawImage(off, 0, 0);
-        } finally {
-          off.width = 0;
-          off.height = 0;
-        }
+        const t = pdfCanvasRef.current;
+        const tCtx = t?.getContext('2d');
+        if (!t || !tCtx) return;
+        t.width = pxW;
+        t.height = pxH;
+        tCtx.drawImage(off, 0, 0);
+      } finally {
+        off.width = 0;
+        off.height = 0;
       }
 
       hasRenderedRef.current = true;
@@ -375,26 +399,34 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
     const handle = renderQueue.enqueue(pageNumber, async () => {
       if (cancelled) return;
       try {
-        await drawPage(false);
+        await drawPage(false, false);
       } catch (err) {
         if (cancelled) return;
         const name = (err as { name?: string } | null)?.name;
         if (name === 'RenderingCancelledException') return;
-        // Retry once at 1× DPR in case mobile GPU/memory rejected the high-DPR canvas
+        // Retry once with a fresh page proxy at 1× DPR (fixes stale proxy & mobile GPU limits)
         try {
-          await drawPage(true);
+          await drawPage(true, true);
         } catch (retryErr) {
           if (cancelled) return;
           const retryName = (retryErr as { name?: string } | null)?.name;
           if (retryName === 'RenderingCancelledException') return;
           console.error(`[PdfViewer] Failed rendering page ${pageNumber}:`, retryErr);
-          setRenderFailed(true);
+          // One automatic soft retry after brief backoff before surfacing Tap to retry
+          if (retryToken === 0) {
+            retryTimer = window.setTimeout(() => {
+              if (!cancelled) setRetryToken(1);
+            }, 400);
+          } else {
+            setRenderFailed(true);
+          }
         }
       }
     });
 
     return () => {
       cancelled = true;
+      window.clearTimeout(retryTimer);
       handle.cancel();
       if (renderTask) {
         try {
@@ -404,7 +436,7 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
         }
       }
     };
-  }, [pdfDoc, renderQueue, pageNumber, availWidth, availHeight, isHoriz, renderZoom, active, retryToken]);
+  }, [pdfDoc, renderQueue, pageNumber, availWidth, renderZoom, active, retryToken]);
 
   // Selectable text layer is only needed for the "Highlight" tool, so it is only built then.
   const wantText = tool === 'text-highlight';
@@ -758,7 +790,7 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
             : 'bg-white'
           : 'bg-[#111115] border border-zinc-800/70'
       }`}
-      style={{ width: layoutW, height: layoutH, contain: 'layout style paint' }}
+      style={{ width: layoutW, height: layoutH, contain: 'layout' }}
     >
       {!rendered && !renderFailed && (
         <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 pointer-events-none">
@@ -900,7 +932,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   }, [lastPageKey]);
 
   const renderQueue = useMemo(
-    () => new PdfRenderQueue(isMobileViewport() ? 1 : 2, () => currentPageRef.current),
+    () => new PdfRenderQueue(isMobileViewport() ? 2 : 3, () => currentPageRef.current),
     // Recreate queue per loaded document so cancelled/stale jobs never carry across files
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [pdfDoc]
@@ -1587,7 +1619,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 pdfDoc={pdfDoc}
                 renderQueue={renderQueue}
                 pageNumber={pageNum}
-                initialActive={Math.abs(pageNum - Math.min(numPages, initialPage)) <= 1}
+                initialActive={Math.abs(pageNum - Math.min(numPages, initialPage)) <= 2}
                 scrollRoot={scrollRoot}
                 availWidth={availWidth}
                 availHeight={availHeight}
@@ -1679,8 +1711,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         </div>
       )}
 
-      {/* Disha: voice study buddy (fades out when not in use; hidden in pure landscape screenshot mode unless chrome revealed) */}
-      {pdfDoc && showChrome && (
+      {/* Disha: voice study buddy (stays visible even when page options are hidden; fades after idle) */}
+      {pdfDoc && (
         <StudyBuddy fileName={file.name} getPageContext={getPageContext} hasDock={!previewOnly} />
       )}
 
