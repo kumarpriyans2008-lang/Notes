@@ -106,6 +106,25 @@ function pickDpr(cssWidth: number, cssHeight: number, forceOne = false) {
   return Math.max(0.75, dpr);
 }
 
+/** Sub-0.05ms check: detects a 100% transparent/unpainted canvas so blank renders never get cached as done. */
+function isCanvasBlank(canvas: HTMLCanvasElement): boolean {
+  const ctx = canvas.getContext('2d');
+  if (!ctx || canvas.width < 2 || canvas.height < 2) return true;
+  try {
+    for (let ry = 1; ry <= 4; ry++) {
+      const y = Math.min(canvas.height - 1, Math.floor((canvas.height * ry) / 5));
+      for (let rx = 1; rx <= 4; rx++) {
+        const x = Math.min(canvas.width - 1, Math.floor((canvas.width * rx) / 5));
+        const px = ctx.getImageData(x, y, 1, 1).data;
+        if (px[3] > 0) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 type CachedBitmapSource = ImageBitmap | HTMLCanvasElement;
 
 interface CachedPageBitmap {
@@ -530,10 +549,11 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
 
     const blitToCanvas = (src: CachedBitmapSource, w: number, h: number) => {
       const target = pdfCanvasRef.current;
-      const tCtx = target?.getContext('2d', { alpha: false });
+      const tCtx = target?.getContext('2d');
       if (!target || !tCtx) return false;
       target.width = w;
       target.height = h;
+      tCtx.clearRect(0, 0, w, h);
       tCtx.imageSmoothingEnabled = true;
       tCtx.imageSmoothingQuality = 'high';
       tCtx.drawImage(src, 0, 0, w, h);
@@ -613,12 +633,19 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
       const off = document.createElement('canvas');
       off.width = pxW;
       off.height = pxH;
+      const offCtx = off.getContext('2d');
+      if (!offCtx) return null;
       let shouldReleaseOff = true;
       try {
-        currentTask = page.render({ canvas: off, viewport, intent: 'display' });
+        currentTask = page.render({ canvasContext: offCtx, canvas: off, viewport, intent: 'display' });
         await currentTask.promise;
         currentTask = null;
         if (cancelled) return null;
+
+        // Guard against silent PDF.js blank/transparent page outputs so they never cache as white squares
+        if (isCanvasBlank(off)) {
+          throw new Error(`Page ${pageNumber} rendered blank`);
+        }
 
         // Paint straight to screen first for lowest possible time-to-first-pixel
         if (!blitToCanvas(off, pxW, pxH)) return null;
@@ -628,48 +655,17 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
           lastRenderKeyRef.current = renderKey;
         }
 
-        // Store in pixel-budgeted LRU cache (prefer GPU-friendly ImageBitmap)
-        if (typeof createImageBitmap === 'function') {
-          try {
-            const bitmap = await createImageBitmap(off);
-            if (!cancelled) {
-              bitmapCache.set({
-                pageNumber,
-                width: pxW,
-                height: pxH,
-                pixels: pxW * pxH,
-                renderKey,
-                isFullRes,
-                source: bitmap,
-              });
-            } else {
-              bitmap.close();
-            }
-          } catch {
-            // Fall back to keeping the canvas element in the cache
-            bitmapCache.set({
-              pageNumber,
-              width: pxW,
-              height: pxH,
-              pixels: pxW * pxH,
-              renderKey,
-              isFullRes,
-              source: off,
-            });
-            shouldReleaseOff = false;
-          }
-        } else {
-          bitmapCache.set({
-            pageNumber,
-            width: pxW,
-            height: pxH,
-            pixels: pxW * pxH,
-            renderKey,
-            isFullRes,
-            source: off,
-          });
-          shouldReleaseOff = false;
-        }
+        // Cache rendered canvas directly (avoids async ImageBitmap copy & Android GPU texture blanks)
+        bitmapCache.set({
+          pageNumber,
+          width: pxW,
+          height: pxH,
+          pixels: pxW * pxH,
+          renderKey,
+          isFullRes,
+          source: off,
+        });
+        shouldReleaseOff = false;
 
         return { dpr, targetDpr };
       } finally {
@@ -1251,7 +1247,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const renderQueue = useMemo(
     () =>
       new PdfRenderQueue(
-        2,
+        isMobileViewport() ? 1 : 2,
         () => currentPageRef.current,
         () => scrollDirRef.current,
         (p) => visiblePagesRef.current.has(p)
@@ -1322,10 +1318,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     if (!el) return;
     const updateSize = () => {
       const horiz = layoutModeRef.current === 'horizontal';
-      const horizontalPadding = horiz ? (window.innerWidth < 640 ? 8 : 110) : window.innerWidth < 640 ? 12 : 48;
-      const cap = horiz ? 1600 : 1040;
-      const w = Math.min(cap, Math.max(280, el.clientWidth - horizontalPadding));
-      setAvailWidth((prev) => (Math.abs(prev - w) < 6 ? prev : w));
+      const cs = getComputedStyle(el);
+      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const cap = horiz ? 2400 : 1040;
+      const w = Math.min(cap, Math.max(280, Math.floor(el.clientWidth - padX)));
+      setAvailWidth((prev) => (Math.abs(prev - w) < 4 ? prev : w));
     };
     updateSize();
     const ro = new ResizeObserver(updateSize);
@@ -1333,25 +1330,25 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => ro.disconnect();
   }, [scrollRoot, isHorizontal]);
 
-  // Load the document with PDF.js hardware acceleration + WASM image decoding.
-  // Fetches the user's saved resume page first so reopening a long PDF renders the right slide first.
+  // Load the document with bundled PDF.js decoder assets (WASM JPX/JBIG2/QCMS, CMaps, ICCs, standard fonts)
+  // so lecture slides and scanned pages never render as blank white rectangles.
   useEffect(() => {
     let cancelled = false;
     setLoadError(null);
     setPdfDoc(null);
     visiblePagesRef.current.clear();
-    const mobile = isMobileViewport();
     const loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(pdfBuffer.slice(0)),
-      enableXfa: false,
-      enableHWA: true,
+      wasmUrl: '/pdfjs/wasm/',
+      cMapUrl: '/pdfjs/cmaps/',
+      cMapPacked: true,
+      standardFontDataUrl: '/pdfjs/standard_fonts/',
+      iccUrl: '/pdfjs/iccs/',
       useWasm: true,
       useSystemFonts: true,
+      enableXfa: false,
+      enableHWA: false,
       fontExtraProperties: false,
-      isOffscreenCanvasSupported: typeof OffscreenCanvas !== 'undefined',
-      isImageDecoderSupported: typeof ImageDecoder !== 'undefined',
-      canvasMaxAreaInBytes: mobile ? 16 * 1024 * 1024 : 64 * 1024 * 1024,
-      maxImageSize: mobile ? 16_777_216 : -1,
     });
     (async () => {
       try {
@@ -1542,9 +1539,12 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     try {
       const el = document.documentElement;
       if (!document.fullscreenElement && el.requestFullscreen) {
-        void el.requestFullscreen().then(() => {
-          (screen.orientation as any)?.lock?.('landscape')?.catch(() => {});
-        }).catch(() => {});
+        const req = el.requestFullscreen({ navigationUI: 'hide' }).catch(() => el.requestFullscreen());
+        void req
+          .then(() => {
+            (screen.orientation as any)?.lock?.('landscape')?.catch(() => {});
+          })
+          .catch(() => {});
       } else {
         (screen.orientation as any)?.lock?.('landscape')?.catch(() => {});
       }
@@ -1565,13 +1565,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   }, []);
 
   useEffect(() => {
-    if (isHorizontal) {
-      enterLandscapeLock();
-    }
     return () => {
       exitLandscapeLock();
     };
-  }, [isHorizontal, enterLandscapeLock, exitLandscapeLock]);
+  }, [exitLandscapeLock]);
 
   const toggleLayoutMode = useCallback(() => {
     const targetPage = currentPageRef.current;
@@ -1902,7 +1899,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     <div className="fixed inset-0 z-40 flex flex-col bg-[#0c0d14] text-white">
       {/* Top Reader Bar (auto-hides in Horizontal fullscreen mode; tap page to reveal) */}
       <header
-        className={`h-14 shrink-0 px-3 sm:px-5 flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-[#0D0D10]/95 backdrop-blur-md transition-all duration-200 z-30 ${
+        className={`min-h-14 shrink-0 pt-[env(safe-area-inset-top)] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:px-5 flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-[#0D0D10]/95 backdrop-blur-md transition-all duration-200 z-30 ${
           showChrome
             ? 'opacity-100 translate-y-0'
             : 'opacity-0 -translate-y-full pointer-events-none fixed top-0 left-0 right-0'
@@ -1985,7 +1982,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         onScroll={handleScroll}
         onClick={handleMainClick}
         className={`relative flex-1 overflow-auto overscroll-contain [touch-action:pan-x_pan-y] [-webkit-overflow-scrolling:touch] ${
-          isHorizontal ? 'px-1 sm:px-14 py-1 pb-6' : 'px-2 sm:px-6 py-3 pb-28'
+          isHorizontal ? 'px-0 py-0 pb-4' : 'px-2 sm:px-6 py-3 pb-28'
         }`}
       >
         {loadError ? (
@@ -2005,7 +2002,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <p className="text-sm text-zinc-400">Opening PDF...</p>
           </div>
         ) : (
-          <div ref={pagesRef} className="w-max min-w-full">
+          <div ref={pagesRef} className="w-max min-w-full flex flex-col items-center">
             {Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
               <PdfPageView
                 key={pageNum}
@@ -2041,7 +2038,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       {pdfDoc && numPages > 1 && (
         <div
           ref={scrubberRef}
-          className="fixed right-0 z-30 flex items-center gap-2 select-none"
+          className="fixed right-[env(safe-area-inset-right)] z-30 flex items-center gap-2 select-none"
           style={{
             top: isHorizontal ? '76px' : '72px',
             transform: isHorizontal ? 'translateY(-50%)' : 'none',
@@ -2111,7 +2108,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
 
       {/* Bottom Annotation Dock (hidden during chrome-free horizontal reading) */}
       {!previewOnly && showChrome && (
-        <div className="fixed bottom-4 left-1/2 -translate-x-1/2 z-40 max-w-[96vw] overflow-x-auto rounded-2xl bg-white/95 dark:bg-[#1C1C20]/95 backdrop-blur-md border border-slate-200 dark:border-zinc-800 shadow-2xl px-2.5 py-2 flex items-center gap-2">
+        <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 max-w-[96vw] overflow-x-auto rounded-2xl bg-white/95 dark:bg-[#1C1C20]/95 backdrop-blur-md border border-slate-200 dark:border-zinc-800 shadow-2xl px-2.5 py-2 flex items-center gap-2">
           {/* Tools */}
           <div className="flex items-center gap-1">
             {[

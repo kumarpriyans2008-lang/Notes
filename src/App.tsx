@@ -1112,7 +1112,7 @@ export default function App() {
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Bar: Switches cleanly between Selection Bar (Screenshot 2) and Normal Bar (Screenshot 1) */}
         {selectionMode ? (
-          <header className="sticky top-0 z-30 h-14 px-4 sm:px-6 flex items-center justify-between bg-white/95 dark:bg-black/95 backdrop-blur-md">
+          <header className="sticky top-0 z-30 min-h-14 pt-[env(safe-area-inset-top)] pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 flex items-center justify-between bg-white/95 dark:bg-black/95 backdrop-blur-md">
             <button
               type="button"
               onClick={() => setSelectedFileIds(new Set())}
@@ -1132,7 +1132,7 @@ export default function App() {
             </button>
           </header>
         ) : (
-          <header className="sticky top-0 z-30 px-4 sm:px-6 py-3.5 flex items-center justify-between gap-3 bg-transparent backdrop-blur-md">
+          <header className="sticky top-0 z-30 pt-[max(0.875rem,env(safe-area-inset-top))] pb-3.5 pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] sm:px-6 flex items-center justify-between gap-3 bg-transparent backdrop-blur-md">
             <div className="flex items-center gap-3.5 min-w-0">
               {(currentFolderId !== 'root' || sidebarFilter !== 'browse') && (
                 <button

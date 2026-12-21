@@ -699,8 +699,17 @@ async function start() {
     app.use(vite.middlewares);
   } else {
     const dist = path.join(process.cwd(), 'dist');
-    app.use(express.static(dist));
+    app.use(
+      express.static(dist, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html') || filePath.endsWith('sw.js') || filePath.endsWith('registerSW.js')) {
+            res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
       res.sendFile(path.join(dist, 'index.html'));
     });
   }
