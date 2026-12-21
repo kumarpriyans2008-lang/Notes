@@ -10,17 +10,24 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#000000" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta name="apple-mobile-web-app-title" content="Notes" />
-    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="/icon-n-192.png" />
+    <link rel="icon" type="image/png" sizes="512x512" href="/icon-n-512.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <style>
+      html, body, #root { background-color: #000000; color: #f4f4f5; margin: 0; }
+      #root { min-height: 100dvh; }
+      html:not(.dark), html:not(.dark) body, html:not(.dark) #root { background-color: #ffffff; color: #0f172a; }
+    </style>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
   </head>
-  <body class="bg-white text-slate-900 dark:bg-black dark:text-slate-100 antialiased selection:bg-sky-500/30">
+  <body class="bg-black text-slate-100 dark:bg-black dark:text-slate-100 antialiased selection:bg-sky-500/30">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
