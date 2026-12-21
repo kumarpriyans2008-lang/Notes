@@ -685,10 +685,10 @@ async function start() {
       try {
         const transformed = await vite.transformRequest('/@vite/client');
         if (!transformed?.code) return next();
-        const patched = transformed.code.replace(
-          'await wsTransport.connect(handlers);',
-          'return;'
-        );
+        const patched = transformed.code
+          .replace('await wsTransport.connect(handlers);', 'return;')
+          .replace('ws.send(JSON.stringify(data));', 'ws?.send(JSON.stringify(data));')
+          .replace('wsTransport.send(data);', 'return;');
         res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
         res.send(patched);
