@@ -670,13 +670,31 @@ async function start() {
   const httpServer = http.createServer(app);
 
   if (!IS_PROD) {
+    process.env.DISABLE_HMR = 'true';
     const { createServer } = await import('vite');
     const vite = await createServer({
       server: {
         middlewareMode: true,
+        ws: false,
         hmr: false,
       },
       appType: 'spa',
+    });
+    // Keep Vite's real style/error helpers intact while skipping the blocked HMR socket in AI Studio
+    app.get('/@vite/client', async (_req, res, next) => {
+      try {
+        const transformed = await vite.transformRequest('/@vite/client');
+        if (!transformed?.code) return next();
+        const patched = transformed.code.replace(
+          'await wsTransport.connect(handlers);',
+          'return;'
+        );
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(patched);
+      } catch (err) {
+        next(err);
+      }
     });
     app.use(vite.middlewares);
   } else {
