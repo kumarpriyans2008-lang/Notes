@@ -7,6 +7,8 @@
  * - Continuous anti-aliased linear-interpolated 16 kHz PCM mic resampler
  * - Silent-gain mic capture sink (fixes Android WebView loopback/fracture glitches)
  * - Odd-byte PCM carry safety + dynamic output sample rate parsing
+ * - Streaming WSOLA pitch-preserving pace adjustment (0.75x–2x, bit-exact bypass at 1x)
+ * - Heartbeat keepalive + AudioContext recovery + seamless auto-reconnect on drops
  */
 
 const INPUT_SAMPLE_RATE = 16000;
@@ -116,6 +118,225 @@ function base64ToUint8(b64: string): Uint8Array {
   return bytes;
 }
 
+/**
+ * Classic streaming WSOLA (Waveform Similarity Overlap-Add) time-stretcher for mono speech PCM.
+ * - Preserves exact vocal pitch, formants, and warmth across 0.75x–2.0x speeds.
+ * - Periodic Hann window at 50% overlap satisfies exact COLA (w[i] + w[i + Hs] === 1).
+ * - Never modifies samples when pace is ~1.0 (bit-exact bypass in GeminiLiveClient).
+ */
+class StreamingWsola {
+  private sampleRate = 0;
+  private winLen = 0;
+  private hop = 0;
+  private searchMax = 0;
+  private win = new Float32Array(0);
+  private overlapTail = new Float32Array(0);
+  private prevCont = new Float32Array(0);
+  private input = new Float32Array(0);
+  private inputLen = 0;
+  private cursor = 0;
+  private started = false;
+
+  private ensureConfig(sampleRate: number) {
+    if (this.sampleRate === sampleRate && this.winLen > 0) return;
+    this.sampleRate = sampleRate;
+    // 32ms window (~768 @ 24kHz), even length so hop = winLen/2 gives exact 50% COLA overlap
+    const rawWin = Math.max(256, Math.round(sampleRate * 0.032));
+    this.winLen = rawWin % 2 === 0 ? rawWin : rawWin + 1;
+    this.hop = this.winLen >> 1;
+    // ±10ms pitch-period search tolerance
+    this.searchMax = Math.max(32, Math.round(sampleRate * 0.01));
+    this.win = new Float32Array(this.winLen);
+    for (let i = 0; i < this.winLen; i++) {
+      this.win[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / this.winLen));
+    }
+    this.reset();
+  }
+
+  reset() {
+    this.overlapTail = new Float32Array(this.hop);
+    this.prevCont = new Float32Array(this.hop);
+    this.input = new Float32Array(0);
+    this.inputLen = 0;
+    this.cursor = 0;
+    this.started = false;
+  }
+
+  hasBuffered(): boolean {
+    return this.inputLen > 0 || this.started;
+  }
+
+  private append(samples: Float32Array) {
+    if (samples.length === 0) return;
+    const needed = this.inputLen + samples.length;
+    if (needed > this.input.length) {
+      let cap = Math.max(4096, this.input.length * 2);
+      while (cap < needed) cap *= 2;
+      const next = new Float32Array(cap);
+      if (this.inputLen > 0) next.set(this.input.subarray(0, this.inputLen), 0);
+      this.input = next;
+    }
+    this.input.set(samples, this.inputLen);
+    this.inputLen = needed;
+  }
+
+  private findBestOffset(ideal: number): number {
+    if (!this.started) return 0;
+    const hs = this.hop;
+    const minOff = Math.max(-this.searchMax, -ideal);
+    const maxOff = Math.min(this.searchMax, this.inputLen - (ideal + hs + hs));
+    if (maxOff <= minOff) return 0;
+
+    // Precompute reference energy once
+    const ref = this.prevCont;
+    let refEnergy = 1e-8;
+    for (let i = 0; i < hs; i++) refEnergy += ref[i] * ref[i];
+    if (refEnergy < 1e-5) return 0; // silence — skip search
+
+    let bestOff = 0;
+    let bestScore = -Infinity;
+
+    // Coarse search (step 2) for ultra-fast mobile execution
+    for (let off = minOff; off <= maxOff; off += 2) {
+      const start = ideal + off;
+      let dot = 0;
+      let energy = 1e-8;
+      for (let i = 0; i < hs; i += 2) {
+        const x = this.input[start + i];
+        const r = ref[i];
+        dot += x * r;
+        energy += x * x;
+      }
+      const score = dot / Math.sqrt(energy);
+      if (score > bestScore) {
+        bestScore = score;
+        bestOff = off;
+      }
+    }
+
+    // Fine refinement (±2 samples at step 1) for exact pitch-phase lock
+    const fineMin = Math.max(minOff, bestOff - 2);
+    const fineMax = Math.min(maxOff, bestOff + 2);
+    for (let off = fineMin; off <= fineMax; off++) {
+      const start = ideal + off;
+      let dot = 0;
+      let energy = 1e-8;
+      for (let i = 0; i < hs; i++) {
+        const x = this.input[start + i];
+        const r = ref[i];
+        dot += x * r;
+        energy += x * x;
+      }
+      const score = dot / Math.sqrt(energy);
+      if (score > bestScore) {
+        bestScore = score;
+        bestOff = off;
+      }
+    }
+
+    return bestOff;
+  }
+
+  private emitOneFrame(chosen: number, outChunks: Float32Array[]) {
+    const hs = this.hop;
+    const w = this.win;
+    const frame = new Float32Array(hs);
+    for (let i = 0; i < hs; i++) {
+      const s = this.overlapTail[i] + this.input[chosen + i] * w[i];
+      frame[i] = s < -1 ? -1 : s > 1 ? 1 : s;
+    }
+    outChunks.push(frame);
+    for (let i = 0; i < hs; i++) {
+      this.overlapTail[i] = this.input[chosen + hs + i] * w[hs + i];
+      this.prevCont[i] = this.input[chosen + hs + i];
+    }
+    this.started = true;
+  }
+
+  private compact(dropBefore: number) {
+    if (dropBefore <= 0) return;
+    if (dropBefore >= this.inputLen) {
+      this.cursor = Math.max(0, this.cursor - this.inputLen);
+      this.inputLen = 0;
+      return;
+    }
+    this.input.copyWithin(0, dropBefore, this.inputLen);
+    this.inputLen -= dropBefore;
+    this.cursor = Math.max(0, this.cursor - dropBefore);
+  }
+
+  process(samples: Float32Array, sampleRate: number, pace: number): Float32Array {
+    this.ensureConfig(sampleRate);
+    this.append(samples);
+
+    const hs = this.hop;
+    const winLen = this.winLen;
+    const smax = this.searchMax;
+    const clampedPace = Math.min(2.25, Math.max(0.5, pace));
+    const ha = hs * clampedPace;
+    const outChunks: Float32Array[] = [];
+
+    // Ensure enough lookahead for full ±searchMax alignment without edge clipping
+    while (Math.round(this.cursor) + smax + winLen <= this.inputLen) {
+      const ideal = Math.round(this.cursor);
+      const off = this.findBestOffset(ideal);
+      const chosen = Math.max(0, Math.min(this.inputLen - winLen, ideal + off));
+      this.emitOneFrame(chosen, outChunks);
+      this.cursor += ha;
+    }
+
+    // Drop samples strictly earlier than next possible search start
+    const safeDrop = Math.floor(this.cursor) - smax - 4;
+    if (safeDrop > hs * 2) {
+      this.compact(safeDrop);
+    }
+
+    return concatFloat32(outChunks);
+  }
+
+  flush(sampleRate: number): Float32Array {
+    if (!this.hasBuffered()) return new Float32Array(0);
+    this.ensureConfig(sampleRate);
+    const outChunks: Float32Array[] = [];
+    const hs = this.hop;
+
+    // Emit the remaining tail smoothly with zero hard cutoff
+    const start = Math.max(0, Math.min(this.inputLen, Math.round(this.cursor)));
+    const rem = this.inputLen - start;
+    if (this.started) {
+      const tail = new Float32Array(hs);
+      const n = Math.min(hs, rem);
+      for (let i = 0; i < n; i++) {
+        const s = this.overlapTail[i] + this.input[start + i] * this.win[i];
+        tail[i] = s < -1 ? -1 : s > 1 ? 1 : s;
+      }
+      for (let i = n; i < hs; i++) {
+        tail[i] = this.overlapTail[i];
+      }
+      outChunks.push(tail);
+    } else if (rem > 0) {
+      outChunks.push(this.input.slice(start, this.inputLen));
+    }
+
+    this.reset();
+    return concatFloat32(outChunks);
+  }
+}
+
+function concatFloat32(chunks: Float32Array[]): Float32Array {
+  if (chunks.length === 0) return new Float32Array(0);
+  if (chunks.length === 1) return chunks[0];
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.length;
+  }
+  return out;
+}
+
 export class GeminiLiveClient {
   private ws: WebSocket | null = null;
   private micStream: MediaStream | null = null;
@@ -127,12 +348,22 @@ export class GeminiLiveClient {
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private silentSink: GainNode | null = null;
   private resampler = new SmoothMicResampler();
+  private stretcher = new StreamingWsola();
   private activeSources = new Set<AudioBufferSourceNode>();
   private nextStartTime = 0;
   private pendingByte: number | null = null;
+  private lastSampleRate = DEFAULT_OUTPUT_SAMPLE_RATE;
+  private pace = 1;
   private speaking = false;
   private muted = false;
   private active = false;
+  private userStopped = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer = 0;
+  private pingTimer = 0;
+  private lastStartOpts: LiveStartOptions = {};
+  private lastPageImage: string | null = null;
+  private visibilityHandler: (() => void) | null = null;
   private callbacks: LiveClientCallbacks = {};
   private idleTimer = 0;
   private stopFadeTimer = 0;
@@ -149,13 +380,24 @@ export class GeminiLiveClient {
     this.muted = muted;
   }
 
+  setPace(pace: number) {
+    const next = Number.isFinite(pace) ? Math.min(2, Math.max(0.75, pace)) : 1;
+    this.pace = next;
+    if (Math.abs(next - 1) < 0.02 && this.stretcher.hasBuffered()) {
+      const tail = this.stretcher.flush(this.lastSampleRate);
+      if (tail.length > 0) this.playSamples(tail, this.lastSampleRate);
+    }
+  }
+
   sendPace(pace: number) {
+    this.setPace(pace);
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: 'pace', pace }));
+      this.ws.send(JSON.stringify({ type: 'pace', pace: this.pace }));
     }
   }
 
   sendPageImage(pageImage: string) {
+    this.lastPageImage = pageImage || null;
     if (this.ws?.readyState === WebSocket.OPEN && pageImage) {
       this.ws.send(JSON.stringify({ type: 'image', data: pageImage }));
     }
@@ -198,6 +440,7 @@ export class GeminiLiveClient {
     window.clearTimeout(this.idleTimer);
     window.clearTimeout(this.stopFadeTimer);
     this.pendingByte = null;
+    this.stretcher.reset();
 
     const ctx = this.outputCtx;
     const gain = this.outputGain;
@@ -260,47 +503,17 @@ export class GeminiLiveClient {
     }, FADE_OUT_MS + 10);
   }
 
-  private scheduleAudio(base64Pcm: string, rawSampleRate?: number) {
+  private playSamples(samples: Float32Array, sampleRate: number) {
     const ctx = this.outputCtx;
-    if (!ctx || !this.active) return;
+    if (!ctx || !this.active || samples.length === 0) return;
     if (ctx.state === 'suspended') {
       ctx.resume().catch(() => {});
     }
 
-    const decoded = base64ToUint8(base64Pcm);
-    if (decoded.byteLength === 0) return;
-
-    // Prepend any odd carry byte from the previous chunk so Int16 alignment never shifts
-    let bytes: Uint8Array;
-    if (this.pendingByte !== null) {
-      bytes = new Uint8Array(decoded.byteLength + 1);
-      bytes[0] = this.pendingByte;
-      bytes.set(decoded, 1);
-      this.pendingByte = null;
-    } else {
-      bytes = decoded;
-    }
-
-    if (bytes.byteLength % 2 === 1) {
-      this.pendingByte = bytes[bytes.byteLength - 1];
-      bytes = bytes.subarray(0, bytes.byteLength - 1);
-    }
-
-    const sampleCount = Math.floor(bytes.byteLength / 2);
-    if (sampleCount <= 0) return;
-
-    const sampleRate =
-      typeof rawSampleRate === 'number' && rawSampleRate >= 8000 && rawSampleRate <= 48000
-        ? rawSampleRate
-        : DEFAULT_OUTPUT_SAMPLE_RATE;
-
-    const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+    const sampleCount = samples.length;
     const buffer = ctx.createBuffer(1, sampleCount, sampleRate);
     const ch = buffer.getChannelData(0);
-    for (let i = 0; i < sampleCount; i++) {
-      const s = view.getInt16(i * 2, true) / 32768;
-      ch[i] = s < -1 ? -1 : s > 1 ? 1 : s;
-    }
+    ch.set(samples);
 
     const now = ctx.currentTime;
     const isFreshStart = this.activeSources.size === 0 && this.nextStartTime <= now + 0.005;
@@ -351,12 +564,294 @@ export class GeminiLiveClient {
     src.start(startAt);
   }
 
+  private scheduleAudio(base64Pcm: string, rawSampleRate?: number) {
+    const ctx = this.outputCtx;
+    if (!ctx || !this.active) return;
+
+    const decoded = base64ToUint8(base64Pcm);
+    if (decoded.byteLength === 0) return;
+
+    // Prepend any odd carry byte from the previous chunk so Int16 alignment never shifts
+    let bytes: Uint8Array;
+    if (this.pendingByte !== null) {
+      bytes = new Uint8Array(decoded.byteLength + 1);
+      bytes[0] = this.pendingByte;
+      bytes.set(decoded, 1);
+      this.pendingByte = null;
+    } else {
+      bytes = decoded;
+    }
+
+    if (bytes.byteLength % 2 === 1) {
+      this.pendingByte = bytes[bytes.byteLength - 1];
+      bytes = bytes.subarray(0, bytes.byteLength - 1);
+    }
+
+    const sampleCount = Math.floor(bytes.byteLength / 2);
+    if (sampleCount <= 0) return;
+
+    const sampleRate =
+      typeof rawSampleRate === 'number' && rawSampleRate >= 8000 && rawSampleRate <= 48000
+        ? rawSampleRate
+        : DEFAULT_OUTPUT_SAMPLE_RATE;
+    this.lastSampleRate = sampleRate;
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+    const raw = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const s = view.getInt16(i * 2, true) / 32768;
+      raw[i] = s < -1 ? -1 : s > 1 ? 1 : s;
+    }
+
+    // At 1x: bit-exact passthrough (100% identical to the original Eclipse voice)
+    if (Math.abs(this.pace - 1) < 0.02) {
+      this.playSamples(raw, sampleRate);
+      return;
+    }
+
+    // At 0.75x, 1.25x, 1.5x, 2x: real pitch-preserving WSOLA time-stretching
+    const stretched = this.stretcher.process(raw, sampleRate, this.pace);
+    if (stretched.length > 0) {
+      this.playSamples(stretched, sampleRate);
+    }
+  }
+
+  private flushPendingAudio() {
+    if (this.stretcher.hasBuffered()) {
+      const tail = this.stretcher.flush(this.lastSampleRate);
+      if (tail.length > 0) this.playSamples(tail, this.lastSampleRate);
+    }
+  }
+
+  private clearHeartbeat() {
+    if (this.pingTimer) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = 0;
+    }
+  }
+
+  private detachMicProcessor() {
+    if (this.processor) {
+      this.processor.onaudioprocess = null;
+      try {
+        this.processor.disconnect();
+      } catch {
+        // ignore
+      }
+      this.processor = null;
+    }
+    if (this.silentSink) {
+      try {
+        this.silentSink.disconnect();
+      } catch {
+        // ignore
+      }
+      this.silentSink = null;
+    }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sourceNode = null;
+    }
+  }
+
+  private attachMicProcessor(ws: WebSocket) {
+    this.detachMicProcessor();
+    try {
+      if (!this.inputCtx || !this.micStream) return;
+      if (this.inputCtx.state === 'suspended') {
+        this.inputCtx.resume().catch(() => {});
+      }
+      const source = this.inputCtx.createMediaStreamSource(this.micStream);
+      // 4096 frames (~85ms @ 48kHz) stays ultra-responsive while preventing UI-thread dropouts
+      const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
+      const silentSink = this.inputCtx.createGain();
+      silentSink.gain.value = 0;
+
+      source.connect(processor);
+      processor.connect(silentSink);
+      silentSink.connect(this.inputCtx.destination);
+
+      this.sourceNode = source;
+      this.processor = processor;
+      this.silentSink = silentSink;
+
+      processor.onaudioprocess = (ev) => {
+        if (!this.active || this.muted || ws.readyState !== WebSocket.OPEN) {
+          this.callbacks.onLevelChange?.(0);
+          return;
+        }
+        // Backpressure guard so upstream mic never clogs downlink AI voice
+        if (ws.bufferedAmount > 64 * 1024) return;
+
+        const inputData = ev.inputBuffer.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < inputData.length; i += 8) {
+          sumSq += inputData[i] * inputData[i];
+        }
+        const rms = Math.min(1, Math.sqrt(sumSq / (inputData.length / 8)) * 6);
+        this.callbacks.onLevelChange?.(rms);
+
+        const pcmBytes = this.resampler.process(
+          inputData,
+          ev.inputBuffer.sampleRate,
+          INPUT_SAMPLE_RATE
+        );
+        if (pcmBytes.byteLength > 0) {
+          ws.send(JSON.stringify({ type: 'audio', data: bytesToBase64(pcmBytes) }));
+        }
+      };
+    } catch {
+      this.callbacks.onError?.('Mic stream setup failed.');
+      this.stop();
+    }
+  }
+
+  private scheduleReconnect(immediate = false) {
+    if (!this.active || this.userStopped || this.reconnectTimer) return;
+    if (this.reconnectAttempts >= 3) {
+      this.callbacks.onError?.('Live connection drop ho gaya — dubara tap karo.');
+      this.stop();
+      return;
+    }
+    const delays = [400, 1200, 2500];
+    const delay = immediate ? 120 : delays[this.reconnectAttempts] ?? 2000;
+    this.reconnectAttempts += 1;
+    this.clearHeartbeat();
+    this.detachMicProcessor();
+    this.callbacks.onStateChange?.('connecting');
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = 0;
+      if (!this.active || this.userStopped) return;
+      this.openSocket();
+    }, delay);
+  }
+
+  private openSocket() {
+    if (!this.active || this.userStopped) return;
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      old.onopen = null;
+      old.onmessage = null;
+      old.onerror = null;
+      old.onclose = null;
+      try {
+        old.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${window.location.host}/live`);
+    this.ws = ws;
+
+    ws.onopen = () => {
+      if (!this.active || this.ws !== ws) return;
+      const opts = this.lastStartOpts;
+      ws.send(
+        JSON.stringify({
+          type: 'start',
+          fileName: opts.fileName || '',
+          pageNumber: opts.pageNumber ?? null,
+          pageImage: this.lastPageImage ?? opts.pageImage ?? null,
+          mode: opts.mode || 'fast',
+          pace: this.pace,
+        })
+      );
+
+      this.clearHeartbeat();
+      this.pingTimer = window.setInterval(() => {
+        if (this.active && this.ws === ws && ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'ping' }));
+          } catch {
+            // ignore
+          }
+        }
+      }, 20_000);
+
+      // Stream smooth 16 kHz PCM mic chunks through a SILENT sink (zero Android loopback/fracture)
+      this.attachMicProcessor(ws);
+    };
+
+    ws.onmessage = (event) => {
+      if (!this.active || this.ws !== ws) return;
+      let msg: any;
+      try {
+        msg = JSON.parse(event.data);
+      } catch {
+        return;
+      }
+      if (msg.type === 'pong') return;
+      if (msg.type === 'ready') {
+        this.reconnectAttempts = 0;
+        this.callbacks.onStateChange?.('live');
+      } else if (msg.type === 'audio' && msg.data) {
+        this.scheduleAudio(msg.data, msg.sampleRate);
+      } else if (msg.type === 'userText' && msg.text) {
+        this.callbacks.onUserText?.(msg.text);
+      } else if (msg.type === 'aiText' && msg.text) {
+        this.callbacks.onAiText?.(msg.text);
+      } else if (msg.type === 'interrupted') {
+        this.stopPlayback(false);
+        this.callbacks.onInterrupted?.();
+      } else if (msg.type === 'turnComplete') {
+        this.flushPendingAudio();
+        this.pendingByte = null;
+        this.callbacks.onTurnComplete?.();
+      } else if (msg.type === 'goAway') {
+        // Server asked us to roll over cleanly before session timeout
+        this.reconnectAttempts = 0;
+        this.scheduleReconnect(true);
+      } else if (msg.type === 'error') {
+        // Only surface fatal text if reconnect cannot recover
+        if (this.reconnectAttempts >= 3) {
+          this.callbacks.onError?.(msg.error || 'Live connection error.');
+        }
+      } else if (msg.type === 'closed') {
+        if (!this.userStopped) {
+          this.scheduleReconnect(false);
+        } else {
+          this.stop();
+        }
+      }
+    };
+
+    ws.onerror = () => {
+      if (!this.active || this.ws !== ws) return;
+      // onclose follows immediately and handles auto-reconnect cleanly
+    };
+
+    ws.onclose = () => {
+      if (!this.active || this.ws !== ws) return;
+      this.clearHeartbeat();
+      if (!this.userStopped) {
+        this.scheduleReconnect(false);
+      } else {
+        this.stop();
+      }
+    };
+  }
+
   async start(opts: LiveStartOptions = {}) {
     if (this.active) return;
     this.active = true;
+    this.userStopped = false;
+    this.reconnectAttempts = 0;
+    this.lastStartOpts = opts;
+    this.lastPageImage = opts.pageImage ?? null;
+    this.pace = typeof opts.pace === 'number' && Number.isFinite(opts.pace)
+      ? Math.min(2, Math.max(0.75, opts.pace))
+      : 1;
     this.muted = false;
     this.pendingByte = null;
     this.resampler.reset();
+    this.stretcher.reset();
     this.callbacks.onStateChange?.('connecting');
 
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
@@ -415,145 +910,47 @@ export class GeminiLiveClient {
       return;
     }
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(`${proto}//${window.location.host}/live`);
-    this.ws = ws;
-
-    ws.onopen = () => {
+    // Keep AudioContexts awake if Android dims screen or briefly steals audio focus
+    const resumeContexts = () => {
       if (!this.active) return;
-      ws.send(
-        JSON.stringify({
-          type: 'start',
-          fileName: opts.fileName || '',
-          pageNumber: opts.pageNumber ?? null,
-          pageImage: opts.pageImage ?? null,
-          mode: opts.mode || 'fast',
-          pace: opts.pace ?? 1,
-        })
-      );
-
-      // Stream smooth 16 kHz PCM mic chunks through a SILENT sink (zero Android loopback/fracture)
-      try {
-        if (!this.inputCtx || !this.micStream) return;
-        const source = this.inputCtx.createMediaStreamSource(this.micStream);
-        // 4096 frames (~85ms @ 48kHz) stays ultra-responsive while preventing UI-thread dropouts
-        const processor = this.inputCtx.createScriptProcessor(4096, 1, 1);
-        const silentSink = this.inputCtx.createGain();
-        silentSink.gain.value = 0;
-
-        source.connect(processor);
-        processor.connect(silentSink);
-        silentSink.connect(this.inputCtx.destination);
-
-        this.sourceNode = source;
-        this.processor = processor;
-        this.silentSink = silentSink;
-
-        processor.onaudioprocess = (ev) => {
-          if (!this.active || this.muted || ws.readyState !== WebSocket.OPEN) {
-            this.callbacks.onLevelChange?.(0);
-            return;
-          }
-          // Backpressure guard so upstream mic never clogs downlink AI voice
-          if (ws.bufferedAmount > 64 * 1024) return;
-
-          const inputData = ev.inputBuffer.getChannelData(0);
-          let sumSq = 0;
-          for (let i = 0; i < inputData.length; i += 8) {
-            sumSq += inputData[i] * inputData[i];
-          }
-          const rms = Math.min(1, Math.sqrt(sumSq / (inputData.length / 8)) * 6);
-          this.callbacks.onLevelChange?.(rms);
-
-          const pcmBytes = this.resampler.process(
-            inputData,
-            ev.inputBuffer.sampleRate,
-            INPUT_SAMPLE_RATE
-          );
-          if (pcmBytes.byteLength > 0) {
-            ws.send(JSON.stringify({ type: 'audio', data: bytesToBase64(pcmBytes) }));
-          }
-        };
-      } catch {
-        this.callbacks.onError?.('Mic stream setup failed.');
-        this.stop();
+      if (this.outputCtx && this.outputCtx.state === 'suspended') {
+        this.outputCtx.resume().catch(() => {});
+      }
+      if (this.inputCtx && this.inputCtx.state === 'suspended') {
+        this.inputCtx.resume().catch(() => {});
       }
     };
-
-    ws.onmessage = (event) => {
-      if (!this.active) return;
-      let msg: any;
-      try {
-        msg = JSON.parse(event.data);
-      } catch {
-        return;
-      }
-      if (msg.type === 'ready') {
-        this.callbacks.onStateChange?.('live');
-      } else if (msg.type === 'audio' && msg.data) {
-        this.scheduleAudio(msg.data, msg.sampleRate);
-      } else if (msg.type === 'userText' && msg.text) {
-        this.callbacks.onUserText?.(msg.text);
-      } else if (msg.type === 'aiText' && msg.text) {
-        this.callbacks.onAiText?.(msg.text);
-      } else if (msg.type === 'interrupted') {
-        this.stopPlayback(false);
-        this.callbacks.onInterrupted?.();
-      } else if (msg.type === 'turnComplete') {
-        this.pendingByte = null;
-        this.callbacks.onTurnComplete?.();
-      } else if (msg.type === 'error') {
-        this.callbacks.onError?.(msg.error || 'Live connection error.');
-      } else if (msg.type === 'closed') {
-        this.stop();
-      }
+    if (this.outputCtx) this.outputCtx.onstatechange = resumeContexts;
+    if (this.inputCtx) this.inputCtx.onstatechange = resumeContexts;
+    if (this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+    }
+    this.visibilityHandler = () => {
+      if (document.visibilityState === 'visible') resumeContexts();
     };
+    document.addEventListener('visibilitychange', this.visibilityHandler);
 
-    ws.onerror = () => {
-      if (!this.active) return;
-      this.callbacks.onStateChange?.('error');
-      this.callbacks.onError?.('Live connection drop ho gaya — dubara tap karo.');
-    };
-
-    ws.onclose = () => {
-      if (!this.active) return;
-      this.stop();
-    };
+    this.openSocket();
   }
 
   stop() {
     const wasActive = this.active;
+    this.userStopped = true;
     this.active = false;
     this.muted = false;
+    window.clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = 0;
+    this.clearHeartbeat();
+    if (this.visibilityHandler) {
+      document.removeEventListener('visibilitychange', this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
     this.callbacks.onLevelChange?.(0);
     this.stopPlayback(true);
     this.resampler.reset();
+    this.stretcher.reset();
+    this.detachMicProcessor();
 
-    if (this.processor) {
-      this.processor.onaudioprocess = null;
-      try {
-        this.processor.disconnect();
-      } catch {
-        // ignore
-      }
-      this.processor = null;
-    }
-    if (this.silentSink) {
-      try {
-        this.silentSink.disconnect();
-      } catch {
-        // ignore
-      }
-      this.silentSink = null;
-    }
-    if (this.sourceNode) {
-      try {
-        this.sourceNode.disconnect();
-      } catch {
-        // ignore
-      }
-      this.sourceNode = null;
-    }
     if (this.micStream) {
       for (const track of this.micStream.getTracks()) {
         track.stop();
@@ -592,10 +989,12 @@ export class GeminiLiveClient {
       this.compressor = null;
     }
     if (this.inputCtx && this.inputCtx.state !== 'closed') {
+      this.inputCtx.onstatechange = null;
       this.inputCtx.close().catch(() => {});
     }
     this.inputCtx = null;
     if (this.outputCtx && this.outputCtx.state !== 'closed') {
+      this.outputCtx.onstatechange = null;
       this.outputCtx.close().catch(() => {});
     }
     this.outputCtx = null;

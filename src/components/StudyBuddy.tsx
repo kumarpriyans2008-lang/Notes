@@ -85,7 +85,7 @@ const QUICK_ACTIONS: { label: string; prompt: string; preferredMode?: AssistantM
 const GREETING = 'Is page se kuch bhi pucho — bol ke ya likh ke.';
 const PACE_OPTIONS = [0.75, 1, 1.25, 1.5, 2] as const;
 type VoicePace = (typeof PACE_OPTIONS)[number];
-const PACE_STORAGE_KEY = 'notes_eclipse_voice_pace_v2';
+const PACE_STORAGE_KEY = 'notes_eclipse_voice_pace_v3';
 const ORB_POS_STORAGE_KEY = 'notes_ai_orb_pos';
 const ORB_GROUP_W = 86; // orb (56) + gap (6) + close btn (24)
 const ORB_GROUP_H = 56;
@@ -120,7 +120,7 @@ function loadSavedPace(): VoicePace {
   } catch {
     // ignore storage errors
   }
-  return 2;
+  return 1;
 }
 
 const SpeechRecognitionCtor: any =
@@ -425,7 +425,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
 
   useEffect(() => {
     getVoicePlayer().setPace(voicePace);
-    liveClientRef.current?.sendPace(voicePace);
+    liveClientRef.current?.setPace(voicePace);
     try {
       localStorage.setItem(PACE_STORAGE_KEY, String(voicePace));
     } catch {
@@ -835,6 +835,7 @@ export const StudyBuddy: React.FC<StudyBuddyProps> = ({ fileName, getPageContext
           setLiveState('connecting');
           setStatus('thinking');
         } else if (state === 'live') {
+          setVoiceError(null);
           setLiveState('live');
           setStatus('listening');
         } else {

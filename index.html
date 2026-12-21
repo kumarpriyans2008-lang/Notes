@@ -10,7 +10,7 @@
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="theme-color" content="#000000" />
-    <meta name="color-scheme" content="dark light" />
+    <meta name="color-scheme" content="dark" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
@@ -22,13 +22,24 @@
       html, body, #root { background-color: #000000; color: #f4f4f5; margin: 0; width: 100%; }
       #root { min-height: 100dvh; }
       html:not(.dark), html:not(.dark) body, html:not(.dark) #root { background-color: #ffffff; color: #0f172a; }
+      .boot-splash { min-height: 100dvh; display: flex; align-items: center; justify-content: center; background: #000000; }
+      html:not(.dark) .boot-splash { background: #ffffff; }
+      .boot-splash img { width: 88px; height: 88px; border-radius: 22px; }
     </style>
+    <script>
+      try {
+        if (localStorage.getItem('notes_theme') === 'light') {
+          document.documentElement.classList.remove('dark');
+        }
+      } catch (e) {}
+    </script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" />
+    <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" media="print" onload="this.media='all'" />
+    <noscript><link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Roboto:wght@400;500;700&display=swap" rel="stylesheet" /></noscript>
   </head>
   <body class="bg-black text-slate-100 dark:bg-black dark:text-slate-100 antialiased selection:bg-sky-500/30">
-    <div id="root"></div>
+    <div id="root"><div class="boot-splash"><img src="/icon-n-192.png" alt="Notes" width="88" height="88" decoding="sync" /></div></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

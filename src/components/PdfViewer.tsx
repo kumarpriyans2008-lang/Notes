@@ -26,6 +26,7 @@ import {
   Trash2,
   Type,
   Undo2,
+  X,
 } from 'lucide-react';
 import type {
   AnnotationItem,
@@ -54,6 +55,7 @@ interface PdfViewerProps {
   onDeleteAnnotation: (id: string) => Promise<void>;
   onOpenWith: (file: NoteFileItem) => void;
   onExportReady?: (filename: string, bytes: Uint8Array) => void;
+  backInterceptorRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 const PEN_COLORS = [
@@ -66,7 +68,7 @@ const PEN_COLORS = [
 
 const STROKE_WIDTHS = [2, 4, 8];
 
-const MIN_ZOOM = 1;
+const MIN_ZOOM = 0.4;
 const MAX_ZOOM = 5;
 const EMPTY_ANNOTATIONS: AnnotationItem[] = [];
 
@@ -92,7 +94,7 @@ function bucketWidth(w: number) {
 }
 
 function fitScaleFor(availWidth: number, naturalWidth: number) {
-  return Math.min(2.6, Math.max(0.15, availWidth / naturalWidth));
+  return Math.min(4, Math.max(0.15, availWidth / naturalWidth));
 }
 
 function pickDpr(cssWidth: number, cssHeight: number, forceOne = false) {
@@ -1095,8 +1097,8 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
       data-page={pageNumber}
       onMouseUp={handleTextMouseUp}
       onTouchEnd={handleTextMouseUp}
-      className={`relative mx-auto shadow-xl rounded-sm overflow-hidden select-none transition-colors duration-150 ${
-        isHoriz ? 'my-2 sm:my-3' : 'my-3 sm:my-4'
+      className={`relative mx-auto overflow-hidden select-none transition-colors duration-150 ${
+        isHoriz ? 'my-px rounded-none shadow-none' : 'my-3 sm:my-4 rounded-sm shadow-xl'
       } ${
         rendered
           ? nightPaper
@@ -1192,6 +1194,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   onDeleteAnnotation,
   onOpenWith,
   onExportReady,
+  backInterceptorRef,
 }) => {
   const viewportRef = useRef<HTMLElement | null>(null);
   const pagesRef = useRef<HTMLDivElement>(null);
@@ -1231,7 +1234,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   );
   const [layoutMode, setLayoutMode] = useState<PdfLayoutMode>(loadPdfLayout);
   const isHorizontal = layoutMode === 'horizontal';
-  const [chromeVisible, setChromeVisible] = useState(() => loadPdfLayout() !== 'horizontal');
+  const [headerVisible, setHeaderVisible] = useState(() => loadPdfLayout() !== 'horizontal');
+  const [dockVisible, setDockVisible] = useState(() => loadPdfLayout() !== 'horizontal');
   const [isScrubbing, setIsScrubbing] = useState(false);
   const layoutModeRef = useRef<PdfLayoutMode>(layoutMode);
   layoutModeRef.current = layoutMode;
@@ -1289,6 +1293,26 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const latest = useRef({ onAddAnnotation, onDeleteAnnotation });
   latest.current = { onAddAnnotation, onDeleteAnnotation };
 
+  // Let hardware/phone Back close the note modal or exit highlighting before closing the PDF
+  useEffect(() => {
+    if (!backInterceptorRef) return;
+    backInterceptorRef.current = () => {
+      if (draftNote) {
+        setDraftNote(null);
+        return true;
+      }
+      if (tool !== 'hand') {
+        setTool('hand');
+        setDockVisible(false);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      backInterceptorRef.current = null;
+    };
+  }, [backInterceptorRef, draftNote, tool]);
+
   // Group annotations per page and keep each page's array identity stable unless its contents change,
   // so unrelated pages never re-render or redraw when one annotation changes.
   const pageAnnCache = useRef(new Map<number, AnnotationItem[]>());
@@ -1312,22 +1336,33 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return next;
   }, [annotations]);
 
-  // Measure container width so slides fill almost edge-to-edge in landscape fullscreen mode
+  // Measure full viewport width so slides cover 100% of the screen edge-to-edge in horizontal mode
   useEffect(() => {
     const el = scrollRoot;
     if (!el) return;
     const updateSize = () => {
       const horiz = layoutModeRef.current === 'horizontal';
       const cs = getComputedStyle(el);
-      const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
-      const cap = horiz ? 2400 : 1040;
-      const w = Math.min(cap, Math.max(280, Math.floor(el.clientWidth - padX)));
+      const padX = horiz ? 0 : (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+      const baseW = horiz
+        ? Math.max(el.clientWidth, window.innerWidth, window.visualViewport?.width || 0)
+        : el.clientWidth;
+      const cap = horiz ? 3200 : 1040;
+      const w = Math.min(cap, Math.max(280, Math.floor(baseW - padX)));
       setAvailWidth((prev) => (Math.abs(prev - w) < 4 ? prev : w));
     };
     updateSize();
     const ro = new ResizeObserver(updateSize);
     ro.observe(el);
-    return () => ro.disconnect();
+    window.addEventListener('resize', updateSize);
+    window.addEventListener('orientationchange', updateSize);
+    window.visualViewport?.addEventListener('resize', updateSize);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('resize', updateSize);
+      window.removeEventListener('orientationchange', updateSize);
+      window.visualViewport?.removeEventListener('resize', updateSize);
+    };
   }, [scrollRoot, isHorizontal]);
 
   // Load the document with bundled PDF.js decoder assets (WASM JPX/JBIG2/QCMS, CMaps, ICCs, standard fonts)
@@ -1433,10 +1468,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         const rr = root.getBoundingClientRect();
         const cx = anchor?.x ?? root.clientWidth / 2;
         const cy = anchor?.y ?? root.clientHeight / 2;
-        const idx =
-          layoutModeRef.current === 'horizontal'
-            ? findPageIndexAtClientX(rr.left + cx)
-            : findPageIndexAtClientY(rr.top + cy);
+        const idx = findPageIndexAtClientY(rr.top + cy);
         const r = (wrap.children[idx] as HTMLElement).getBoundingClientRect();
         pendingAnchorRef.current = {
           idx,
@@ -1451,7 +1483,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       if (sync) flushSync(() => setZoomMultiplier(clamped));
       else setZoomMultiplier(clamped);
     },
-    [findPageIndexAtClientX, findPageIndexAtClientY]
+    [findPageIndexAtClientY]
   );
 
   useLayoutEffect(() => {
@@ -1464,11 +1496,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     if (!el) return;
     const rr = root.getBoundingClientRect();
     const r = el.getBoundingClientRect();
-    root.scrollTop = r.top - rr.top + root.scrollTop + a.frac * r.height - a.cy;
-    if (layoutModeRef.current === 'horizontal') {
-      root.scrollLeft = r.left - rr.left + root.scrollLeft + a.xFracInPage * r.width - a.cx;
+    root.scrollTop = Math.max(0, r.top - rr.top + root.scrollTop + a.frac * r.height - a.cy);
+    if (zoomRef.current <= 1.01) {
+      root.scrollLeft = 0;
+    } else if (layoutModeRef.current === 'horizontal') {
+      root.scrollLeft = Math.max(0, r.left - rr.left + root.scrollLeft + a.xFracInPage * r.width - a.cx);
     } else {
-      root.scrollLeft = a.xFrac * root.scrollWidth - a.cx;
+      root.scrollLeft = Math.max(0, a.xFrac * root.scrollWidth - a.cx);
     }
   }, [zoomMultiplier]);
 
@@ -1575,7 +1609,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setLayoutMode((prev) => {
       const next: PdfLayoutMode = prev === 'horizontal' ? 'vertical' : 'horizontal';
       layoutModeRef.current = next;
-      setChromeVisible(next !== 'horizontal');
+      setHeaderVisible(next !== 'horizontal');
+      setDockVisible(next !== 'horizontal');
       try {
         localStorage.setItem(PDF_LAYOUT_KEY, next);
       } catch {
@@ -1651,15 +1686,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       wrap.style.willChange = '';
     };
 
-    const onTouchStart = (e: TouchEvent) => {
-      if (!canGesture || e.touches.length !== 2) return;
-      e.preventDefault();
+    const beginPinch = (touches: TouchList) => {
       active = true;
       const rr = el.getBoundingClientRect();
-      startDist = Math.max(12, dist(e.touches));
+      startDist = Math.max(12, dist(touches));
       startZoom = zoomRef.current;
       liveFactor = 1;
-      startMid = midpoint(e.touches, rr);
+      startMid = midpoint(touches, rr);
       curMid = startMid;
       wrap.style.transformOrigin = `${startMid.x + el.scrollLeft - wrap.offsetLeft}px ${
         startMid.y + el.scrollTop - wrap.offsetTop
@@ -1667,12 +1700,23 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       wrap.style.willChange = 'transform';
     };
 
+    const onTouchStart = (e: TouchEvent) => {
+      if (!canGesture || e.touches.length !== 2) return;
+      if (e.cancelable) e.preventDefault();
+      beginPinch(e.touches);
+    };
+
     const onTouchMove = (e: TouchEvent) => {
-      if (!active || e.touches.length !== 2) return;
-      e.preventDefault();
+      if (!canGesture || e.touches.length !== 2) return;
+      if (e.cancelable) e.preventDefault();
+      // Catch Android staggered two-finger pinch even if touchstart fired mid-scroll
+      if (!active) {
+        beginPinch(e.touches);
+        return;
+      }
       const rr = el.getBoundingClientRect();
       const newZoom = clampZoom(startZoom * (dist(e.touches) / startDist));
-      liveFactor = newZoom / startZoom;
+      liveFactor = newZoom / Math.max(0.01, startZoom);
       curMid = midpoint(e.touches, rr);
       const panX = curMid.x - startMid.x;
       const panY = curMid.y - startMid.y;
@@ -1700,8 +1744,8 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       flushSync(() => setZoomMultiplier(finalZoom));
       if (anchorEl) {
         const r2 = anchorEl.getBoundingClientRect();
-        el.scrollTop = r2.top - rr.top + el.scrollTop + anchorFrac * r2.height - (startMid.y + panY);
-        el.scrollLeft = anchorXFrac * el.scrollWidth - (startMid.x + panX);
+        el.scrollTop = Math.max(0, r2.top - rr.top + el.scrollTop + anchorFrac * r2.height - (startMid.y + panY));
+        el.scrollLeft = finalZoom <= 1.01 ? 0 : Math.max(0, anchorXFrac * el.scrollWidth - (startMid.x + panX));
       }
     };
 
@@ -1730,31 +1774,36 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     };
   }, [scrollRoot, pdfDoc, canGesture, applyZoom, findPageIndexAtClientY]);
 
-  // Double-tap to zoom in/out; single-tap toggles chrome in Horizontal fullscreen mode
+  // Horizontal mode: double-tap toggles the upper banner; triple-tap toggles the bottom highlighter banner (no single-tap trigger, no double-tap zoom).
+  const tapCountRef = useRef(0);
   const lastTapRef = useRef({ t: 0, x: 0, y: 0 });
-  const singleTapTimerRef = useRef(0);
+  const tapTimerRef = useRef(0);
+  useEffect(() => () => window.clearTimeout(tapTimerRef.current), []);
   const handleMainClick = (e: React.MouseEvent<HTMLElement>) => {
     if (tool !== 'hand') return;
     if ((e.target as HTMLElement).closest('button, input, a')) return;
+    if (!isHorizontal) return;
     const now = performance.now();
     const last = lastTapRef.current;
-    if (now - last.t < 290 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 32) {
-      window.clearTimeout(singleTapTimerRef.current);
+    const sameSpot = now - last.t < 320 && Math.hypot(e.clientX - last.x, e.clientY - last.y) < 40;
+    const count = sameSpot ? tapCountRef.current + 1 : 1;
+    tapCountRef.current = count;
+    lastTapRef.current = { t: now, x: e.clientX, y: e.clientY };
+
+    window.clearTimeout(tapTimerRef.current);
+    if (count >= 3) {
+      tapCountRef.current = 0;
       lastTapRef.current = { t: 0, x: 0, y: 0 };
-      const rr = e.currentTarget.getBoundingClientRect();
-      applyZoom(zoomRef.current > 1.15 ? 1 : 2.2, {
-        x: e.clientX - rr.left,
-        y: e.clientY - rr.top,
-      });
-    } else {
-      lastTapRef.current = { t: now, x: e.clientX, y: e.clientY };
-      if (isHorizontal) {
-        window.clearTimeout(singleTapTimerRef.current);
-        singleTapTimerRef.current = window.setTimeout(() => {
-          setChromeVisible((v) => !v);
-        }, 260);
-      }
+      setDockVisible((v) => !v);
+      return;
     }
+    tapTimerRef.current = window.setTimeout(() => {
+      const finalCount = tapCountRef.current;
+      tapCountRef.current = 0;
+      if (finalCount === 2) {
+        setHeaderVisible((v) => !v);
+      }
+    }, 320);
   };
 
   // Lets the study buddy "see" the page being read (reuses cached bitmap when available for instant response)
@@ -1893,14 +1942,31 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     setDraftNote(null);
   };
 
-  const showChrome = !isHorizontal || chromeVisible;
+  const showHeader = !isHorizontal || headerVisible;
+  const showDock = !previewOnly && (!isHorizontal || dockVisible || tool !== 'hand');
+  const activeToolLabel =
+    tool === 'text-highlight'
+      ? 'Highlight'
+      : tool === 'pen'
+        ? 'Write'
+        : tool === 'highlighter'
+          ? 'Marker'
+          : tool === 'note'
+            ? 'Note'
+            : tool === 'eraser'
+              ? 'Erase'
+              : 'Read';
 
   return (
-    <div className="fixed inset-0 z-40 flex flex-col bg-[#0c0d14] text-white">
+    <div
+      className={`fixed inset-0 z-40 flex flex-col text-white ${
+        isHorizontal ? 'bg-black' : 'bg-[#0c0d14]'
+      }`}
+    >
       {/* Top Reader Bar (auto-hides in Horizontal fullscreen mode; tap page to reveal) */}
       <header
         className={`min-h-14 shrink-0 pt-[env(safe-area-inset-top)] pl-[max(0.75rem,env(safe-area-inset-left))] pr-[max(0.75rem,env(safe-area-inset-right))] sm:px-5 flex items-center justify-between gap-2 border-b border-zinc-800/80 bg-[#0D0D10]/95 backdrop-blur-md transition-all duration-200 z-30 ${
-          showChrome
+          showHeader
             ? 'opacity-100 translate-y-0'
             : 'opacity-0 -translate-y-full pointer-events-none fixed top-0 left-0 right-0'
         }`}
@@ -1982,7 +2048,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         onScroll={handleScroll}
         onClick={handleMainClick}
         className={`relative flex-1 overflow-auto overscroll-contain [touch-action:pan-x_pan-y] [-webkit-overflow-scrolling:touch] ${
-          isHorizontal ? 'px-0 py-0 pb-4' : 'px-2 sm:px-6 py-3 pb-28'
+          isHorizontal ? 'px-0 py-0 pb-0 bg-black no-scrollbar' : 'px-2 sm:px-6 py-3 pb-28'
         }`}
       >
         {loadError ? (
@@ -2002,7 +2068,12 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
             <p className="text-sm text-zinc-400">Opening PDF...</p>
           </div>
         ) : (
-          <div ref={pagesRef} className="w-max min-w-full flex flex-col items-center">
+          <div
+            ref={pagesRef}
+            className={`flex flex-col items-center ${
+              isHorizontal && zoomMultiplier <= 1.01 ? 'w-full' : 'w-max min-w-full'
+            }`}
+          >
             {Array.from({ length: numPages }, (_, idx) => idx + 1).map((pageNum) => (
               <PdfPageView
                 key={pageNum}
@@ -2101,111 +2172,149 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
         </div>
       )}
 
-      {/* Disha: voice study buddy (stays visible even when page options are hidden; fades after idle) */}
-      {pdfDoc && (
-        <StudyBuddy fileName={file.name} getPageContext={getPageContext} hasDock={!previewOnly} />
+      {/* Always-visible floating exit chip whenever highlighting/drawing is active in horizontal mode */}
+      {!previewOnly && isHorizontal && tool !== 'hand' && (
+        <button
+          type="button"
+          onClick={() => {
+            setTool('hand');
+            setDockVisible(false);
+          }}
+          aria-label={`Turn off ${activeToolLabel} mode`}
+          className="fixed top-[max(0.75rem,env(safe-area-inset-top))] left-[max(0.75rem,env(safe-area-inset-left))] z-40 inline-flex items-center gap-2 pl-3 pr-2.5 py-2 rounded-full bg-[#1C1C20]/95 border border-sky-400/50 text-white text-xs font-semibold shadow-2xl backdrop-blur-md active:scale-95 transition-transform"
+        >
+          <span className="w-2 h-2 rounded-full bg-sky-400 shrink-0" />
+          <span>{activeToolLabel} On</span>
+          <span className="inline-flex items-center gap-1 pl-2 ml-0.5 border-l border-white/20 text-sky-300">
+            Off
+            <X className="w-3.5 h-3.5" />
+          </span>
+        </button>
       )}
 
-      {/* Bottom Annotation Dock (hidden during chrome-free horizontal reading) */}
-      {!previewOnly && showChrome && (
-        <div className="fixed bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 max-w-[96vw] overflow-x-auto rounded-2xl bg-white/95 dark:bg-[#1C1C20]/95 backdrop-blur-md border border-slate-200 dark:border-zinc-800 shadow-2xl px-2.5 py-2 flex items-center gap-2">
-          {/* Tools */}
-          <div className="flex items-center gap-1">
-            {[
-              { id: 'hand' as ToolMode, icon: Hand, label: 'Read' },
-              { id: 'text-highlight' as ToolMode, icon: Type, label: 'Highlight' },
-              { id: 'pen' as ToolMode, icon: PenTool, label: 'Write' },
-              { id: 'highlighter' as ToolMode, icon: Highlighter, label: 'Marker' },
-              { id: 'note' as ToolMode, icon: MessageSquarePlus, label: 'Note' },
-              { id: 'eraser' as ToolMode, icon: Eraser, label: 'Erase' },
-            ].map((item) => {
-              const Icon = item.icon;
-              const active = tool === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTool(item.id)}
-                  title={item.label}
-                  aria-label={item.label}
-                  className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
-                    active
-                      ? 'bg-sky-500 text-white'
-                      : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
-                  }`}
-                >
-                  <Icon className="w-4 h-4" />
-                  <span className="hidden md:inline">{item.label}</span>
-                </button>
-              );
-            })}
-          </div>
+      {/* Disha: voice study buddy (stays visible even when page options are hidden; fades after idle) */}
+      {pdfDoc && (
+        <StudyBuddy fileName={file.name} getPageContext={getPageContext} hasDock={showDock} />
+      )}
 
-          {/* Colors & Stroke Width — expanded only when writing/highlighting */}
-          {tool !== 'hand' && (
-            <>
-              <div className="flex items-center gap-1.5 pl-2 pr-2 border-l border-r border-slate-200 dark:border-zinc-800">
-                {PEN_COLORS.map((swatch) => (
+      {/* Bottom Annotation Dock (pinned visible while highlighting in horizontal mode so exit is always reachable) */}
+      {showDock && (
+        <div className="fixed bottom-[max(0.75rem,env(safe-area-inset-bottom))] left-1/2 -translate-x-1/2 z-40 max-w-[96vw] rounded-2xl bg-white/95 dark:bg-[#1C1C20]/95 backdrop-blur-md border border-slate-200 dark:border-zinc-800 shadow-2xl px-2 py-2 flex items-center gap-1.5">
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar min-w-0 px-0.5">
+            {/* Tools */}
+            <div className="flex items-center gap-1 shrink-0">
+              {[
+                { id: 'hand' as ToolMode, icon: Hand, label: 'Read' },
+                { id: 'text-highlight' as ToolMode, icon: Type, label: 'Highlight' },
+                { id: 'pen' as ToolMode, icon: PenTool, label: 'Write' },
+                { id: 'highlighter' as ToolMode, icon: Highlighter, label: 'Marker' },
+                { id: 'note' as ToolMode, icon: MessageSquarePlus, label: 'Note' },
+                { id: 'eraser' as ToolMode, icon: Eraser, label: 'Erase' },
+              ].map((item) => {
+                const Icon = item.icon;
+                const active = tool === item.id;
+                return (
                   <button
-                    key={swatch.id}
+                    key={item.id}
                     type="button"
-                    onClick={() => setColor(swatch.hex)}
-                    aria-label={swatch.label}
-                    title={swatch.label}
-                    className={`w-6 h-6 rounded-full transition-transform shrink-0 ${
-                      color === swatch.hex
-                        ? 'scale-115 ring-2 ring-sky-500 ring-offset-2 ring-offset-white dark:ring-offset-zinc-900'
-                        : 'hover:scale-105'
+                    onClick={() => setTool((prev) => (item.id !== 'hand' && prev === item.id ? 'hand' : item.id))}
+                    title={active && item.id !== 'hand' ? `Turn off ${item.label}` : item.label}
+                    aria-label={active && item.id !== 'hand' ? `Turn off ${item.label}` : item.label}
+                    className={`flex items-center gap-1.5 px-2.5 py-2 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 min-h-[40px] ${
+                      active
+                        ? 'bg-sky-500 text-white'
+                        : 'text-slate-600 dark:text-zinc-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
                     }`}
-                    style={{ backgroundColor: swatch.hex }}
-                  />
-                ))}
-              </div>
+                  >
+                    <Icon className="w-4 h-4" />
+                    <span className="hidden md:inline">{item.label}</span>
+                  </button>
+                );
+              })}
+            </div>
 
-              {(tool === 'pen' || tool === 'highlighter') && (
-                <div className="flex items-center gap-1 pr-2 border-r border-slate-200 dark:border-zinc-800">
-                  {STROKE_WIDTHS.map((w) => (
+            {/* Colors & Stroke Width — expanded only when writing/highlighting */}
+            {tool !== 'hand' && (
+              <>
+                <div className="flex items-center gap-1.5 pl-2 pr-2 border-l border-r border-slate-200 dark:border-zinc-800 shrink-0">
+                  {PEN_COLORS.map((swatch) => (
                     <button
-                      key={w}
+                      key={swatch.id}
                       type="button"
-                      onClick={() => setStrokeWidth(w)}
-                      aria-label={`Stroke width ${w}px`}
-                      className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
-                        strokeWidth === w
-                          ? 'bg-slate-200 dark:bg-zinc-700'
-                          : 'hover:bg-slate-100 dark:hover:bg-zinc-800'
+                      onClick={() => setColor(swatch.hex)}
+                      aria-label={swatch.label}
+                      title={swatch.label}
+                      className={`w-6 h-6 rounded-full transition-transform shrink-0 ${
+                        color === swatch.hex
+                          ? 'scale-115 ring-2 ring-sky-500 ring-offset-2 ring-offset-white dark:ring-offset-zinc-900'
+                          : 'hover:scale-105'
                       }`}
-                    >
-                      <span
-                        className="rounded-full bg-slate-800 dark:bg-white"
-                        style={{ width: w + 3, height: w + 3 }}
-                      />
-                    </button>
+                      style={{ backgroundColor: swatch.hex }}
+                    />
                   ))}
                 </div>
-              )}
 
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={undoStack.length === 0}
-                  onClick={handleUndo}
-                  aria-label="Undo"
-                  className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 min-w-[38px] min-h-[38px] flex items-center justify-center"
-                >
-                  <Undo2 className="w-4 h-4" />
-                </button>
-                <button
-                  type="button"
-                  disabled={redoStack.length === 0}
-                  onClick={handleRedo}
-                  aria-label="Redo"
-                  className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 min-w-[38px] min-h-[38px] flex items-center justify-center"
-                >
-                  <Redo2 className="w-4 h-4" />
-                </button>
-              </div>
-            </>
+                {(tool === 'pen' || tool === 'highlighter') && (
+                  <div className="flex items-center gap-1 pr-2 border-r border-slate-200 dark:border-zinc-800 shrink-0">
+                    {STROKE_WIDTHS.map((w) => (
+                      <button
+                        key={w}
+                        type="button"
+                        onClick={() => setStrokeWidth(w)}
+                        aria-label={`Stroke width ${w}px`}
+                        className={`w-8 h-8 rounded-lg flex items-center justify-center transition-colors ${
+                          strokeWidth === w
+                            ? 'bg-slate-200 dark:bg-zinc-700'
+                            : 'hover:bg-slate-100 dark:hover:bg-zinc-800'
+                        }`}
+                      >
+                        <span
+                          className="rounded-full bg-slate-800 dark:bg-white"
+                          style={{ width: w + 3, height: w + 3 }}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={undoStack.length === 0}
+                    onClick={handleUndo}
+                    aria-label="Undo"
+                    className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 min-w-[38px] min-h-[38px] flex items-center justify-center"
+                  >
+                    <Undo2 className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={redoStack.length === 0}
+                    onClick={handleRedo}
+                    aria-label="Redo"
+                    className="p-2 rounded-xl hover:bg-slate-100 dark:hover:bg-zinc-800 disabled:opacity-30 min-w-[38px] min-h-[38px] flex items-center justify-center"
+                  >
+                    <Redo2 className="w-4 h-4" />
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Non-scrolling exit button so turning off highlighting is ALWAYS one tap away */}
+          {tool !== 'hand' && (
+            <button
+              type="button"
+              onClick={() => {
+                setTool('hand');
+                setDockVisible(false);
+              }}
+              aria-label="Done annotating"
+              className="shrink-0 inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-sky-500 text-white text-xs font-semibold hover:bg-sky-600 active:scale-95 transition-all min-h-[40px]"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>Done</span>
+            </button>
           )}
         </div>
       )}

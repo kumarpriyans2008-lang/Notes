@@ -1,6 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
-import { PDFDocument } from 'pdf-lib';
 import {
   ArrowLeft,
   ArrowUpDown,
@@ -81,7 +80,6 @@ import {
   sharePdfFile,
   triggerBlobDownload,
 } from './services/pdfExport';
-import { ensureStarterWorkspaceLocal } from './services/samplePdfFactory';
 import {
   FOLDER_THEME_LIST,
   resolveChapterTheme,
@@ -224,6 +222,9 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef(false);
+  const viewerBackInterceptorRef = useRef<(() => boolean) | null>(null);
+  const hasHistorySentinelRef = useRef(false);
+  const ignoringAutoBackRef = useRef(false);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -248,29 +249,61 @@ export default function App() {
       metaTheme.setAttribute('content', theme === 'dark' ? '#000000' : '#ffffff');
     }
     void setSetting('theme', theme);
+    try {
+      localStorage.setItem('notes_theme', theme);
+    } catch {
+      // ignore storage errors
+    }
   }, [theme]);
 
-  // Initial local IndexedDB hydration (works 100% offline)
+  // Initial local IndexedDB hydration (parallelized, works 100% offline)
   useEffect(() => {
     let active = true;
     async function init() {
-      const savedTheme = await getSetting<ThemeMode>('theme');
-      if (savedTheme && active) setTheme(savedTheme);
+      let alreadySeededFast = false;
+      try {
+        alreadySeededFast = localStorage.getItem('notes_seeded_v1') === '1';
+      } catch {
+        alreadySeededFast = false;
+      }
 
-      const savedFolderThemes = await getSetting<Record<string, FolderThemeId>>('folderThemes');
-      if (savedFolderThemes && active) setFolderThemes(savedFolderThemes);
+      if (!alreadySeededFast) {
+        const { ensureStarterWorkspaceLocal } = await import('./services/samplePdfFactory');
+        await ensureStarterWorkspaceLocal();
+      }
 
-      const savedSortMode = await getSetting<FileSortMode>('fileSortMode');
-      if (savedSortMode && active) setFileSortMode(savedSortMode);
-
-      await ensureStarterWorkspaceLocal();
-      const [localFolders, localFiles, localAnns] = await Promise.all([
-        getAllFolders(),
-        getAllFiles(),
-        getAllAnnotations(),
-      ]);
+      const [savedTheme, savedFolderThemes, savedSortMode, localFolders, localFiles, localAnns] =
+        await Promise.all([
+          getSetting<ThemeMode>('theme'),
+          getSetting<Record<string, FolderThemeId>>('folderThemes'),
+          getSetting<FileSortMode>('fileSortMode'),
+          getAllFolders(),
+          getAllFiles(),
+          getAllAnnotations(),
+        ]);
 
       if (!active) return;
+      if (savedTheme) setTheme(savedTheme);
+      if (savedFolderThemes) setFolderThemes(savedFolderThemes);
+      if (savedSortMode) setFileSortMode(savedSortMode);
+
+      if (localFolders.length === 0 && alreadySeededFast) {
+        const { ensureStarterWorkspaceLocal } = await import('./services/samplePdfFactory');
+        await ensureStarterWorkspaceLocal();
+        const [f2, files2, anns2] = await Promise.all([
+          getAllFolders(),
+          getAllFiles(),
+          getAllAnnotations(),
+        ]);
+        if (!active) return;
+        setFolders(f2);
+        setFiles(files2);
+        setAnnotations(anns2);
+        if (!f2.some((f) => f.id === 'folder_maths')) setCurrentFolderId('root');
+        setLoadingLocal(false);
+        return;
+      }
+
       setFolders(localFolders);
       setFiles(localFiles);
       setAnnotations(localAnns);
@@ -495,6 +528,7 @@ export default function App() {
       sidebarFilter === 'browse' ? currentFolderId : 'root';
     const created: NoteFileItem[] = [];
 
+    const { PDFDocument } = await import('pdf-lib');
     for (const rawFile of approvedFiles) {
       const ab = await rawFile.arrayBuffer();
       let pageCount = 1;
@@ -878,6 +912,149 @@ export default function App() {
       setSelectedFileIds(new Set());
     }
   };
+
+  // True whenever pressing phone Back should step back inside the app instead of closing it
+  const canStepBack =
+    !!downloadSheet ||
+    !!handoffModal ||
+    appLinkOpen ||
+    !!moveModalFileIds ||
+    !!tagModalFileIds ||
+    newFolderOpen ||
+    !!lockedFilePrompt ||
+    !!openWithFile ||
+    vaultModalOpen ||
+    importCandidates.length > 0 ||
+    !!activeViewer ||
+    moreMenuOpen ||
+    addMenuOpen ||
+    bottomMoreOpen ||
+    searchOpen ||
+    selectionMode ||
+    sidebarFilter !== 'browse' ||
+    !!(currentFolder && currentFolder.parentId);
+
+  const popBackRef = useRef<() => boolean>(() => false);
+  popBackRef.current = () => {
+    if (downloadSheet) {
+      closeDownloadLinkSheet();
+      return true;
+    }
+    if (handoffModal) {
+      if (handoffModal.blobUrl) URL.revokeObjectURL(handoffModal.blobUrl);
+      setHandoffModal(null);
+      return true;
+    }
+    if (appLinkOpen) {
+      setAppLinkOpen(false);
+      return true;
+    }
+    if (moveModalFileIds) {
+      setMoveModalFileIds(null);
+      return true;
+    }
+    if (tagModalFileIds) {
+      setTagModalFileIds(null);
+      return true;
+    }
+    if (newFolderOpen) {
+      setNewFolderOpen(false);
+      return true;
+    }
+    if (lockedFilePrompt) {
+      setLockedFilePrompt(null);
+      return true;
+    }
+    if (openWithFile) {
+      setOpenWithFile(null);
+      return true;
+    }
+    if (vaultModalOpen) {
+      setVaultModalOpen(false);
+      return true;
+    }
+    if (importCandidates.length > 0) {
+      setImportCandidates([]);
+      return true;
+    }
+    if (activeViewer) {
+      if (viewerBackInterceptorRef.current?.()) {
+        return true;
+      }
+      setActiveViewer(null);
+      return true;
+    }
+    if (moreMenuOpen || addMenuOpen || bottomMoreOpen) {
+      setMoreMenuOpen(false);
+      setAddMenuOpen(false);
+      setBottomMoreOpen(false);
+      return true;
+    }
+    if (searchOpen) {
+      setSearchOpen(false);
+      setSearchQuery('');
+      return true;
+    }
+    if (selectionMode) {
+      setSelectedFileIds(new Set());
+      return true;
+    }
+    if (sidebarFilter !== 'browse') {
+      setSidebarFilter('browse');
+      return true;
+    }
+    if (currentFolder && currentFolder.parentId) {
+      setCurrentFolderId(currentFolder.parentId);
+      setSelectedFileIds(new Set());
+      return true;
+    }
+    return false;
+  };
+
+  // Sync a single sentinel history entry so Android Back button steps inside the app
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    if (canStepBack && !hasHistorySentinelRef.current) {
+      try {
+        window.history.pushState({ notesBackGuard: true }, '');
+        hasHistorySentinelRef.current = true;
+      } catch {
+        // ignore restricted history environments
+      }
+    } else if (!canStepBack && hasHistorySentinelRef.current) {
+      hasHistorySentinelRef.current = false;
+      ignoringAutoBackRef.current = true;
+      try {
+        window.history.back();
+      } catch {
+        ignoringAutoBackRef.current = false;
+      }
+    }
+  }, [canStepBack]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      if (ignoringAutoBackRef.current) {
+        ignoringAutoBackRef.current = false;
+        return;
+      }
+      const handled = popBackRef.current();
+      if (handled) {
+        // Keep the sentinel pushed so the next hardware Back tap also steps inside the app
+        try {
+          window.history.pushState({ notesBackGuard: true }, '');
+          hasHistorySentinelRef.current = true;
+        } catch {
+          hasHistorySentinelRef.current = false;
+        }
+      } else {
+        hasHistorySentinelRef.current = false;
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const activeChapterTheme = useMemo(() => {
     if (sidebarFilter !== 'browse' || currentFolderId === 'root') {
@@ -2232,6 +2409,7 @@ export default function App() {
           onExportReady={(filename, bytes) =>
             openDownloadLinkSheet(filename, bytes, 'Annotated PDF ready to save or open')
           }
+          backInterceptorRef={viewerBackInterceptorRef}
         />
         </Suspense>
       )}

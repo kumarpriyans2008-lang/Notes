@@ -1,19 +1,19 @@
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { AnnotationItem } from '../types';
 
-function hexToRgb(hex: string) {
+function hexToRgbValues(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
-  if (clean.length !== 6) return rgb(0.98, 0.8, 0.08);
+  if (clean.length !== 6) return [0.98, 0.8, 0.08];
   const r = parseInt(clean.slice(0, 2), 16) / 255;
   const g = parseInt(clean.slice(2, 4), 16) / 255;
   const b = parseInt(clean.slice(4, 6), 16) / 255;
-  return rgb(r, g, b);
+  return [r, g, b];
 }
 
 export async function buildAnnotatedPdfBytes(
   rawBuffer: ArrayBuffer,
   annotations: AnnotationItem[]
 ): Promise<Uint8Array> {
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
   const pdfDoc = await PDFDocument.load(rawBuffer);
   const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
   const pages = pdfDoc.getPages();
@@ -22,7 +22,8 @@ export async function buildAnnotatedPdfBytes(
     const page = pages[ann.pageNumber - 1];
     if (!page) continue;
     const { width, height } = page.getSize();
-    const color = hexToRgb(ann.color);
+    const [r, g, b] = hexToRgbValues(ann.color);
+    const color = rgb(r, g, b);
 
     if (ann.kind === 'text-highlight' && ann.rects.length > 0) {
       for (const r of ann.rects) {

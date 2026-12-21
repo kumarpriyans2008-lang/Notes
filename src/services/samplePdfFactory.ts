@@ -1,4 +1,3 @@
-import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import type { FolderItem, NoteFileItem } from '../types';
 import {
   formatDateLabel,
@@ -16,6 +15,7 @@ async function createMathPdfBuffer(
   notes: string[],
   drawCircle: boolean
 ): Promise<Uint8Array> {
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
   const doc = await PDFDocument.create();
   const fontBold = await doc.embedFont(StandardFonts.HelveticaBold);
   const fontRegular = await doc.embedFont(StandardFonts.Helvetica);
@@ -210,7 +210,14 @@ async function createMathPdfBuffer(
 
 export async function ensureStarterWorkspaceLocal(): Promise<void> {
   const alreadySeeded = await getSetting<boolean>('seededLocal_v1');
-  if (alreadySeeded) return;
+  if (alreadySeeded) {
+    try {
+      localStorage.setItem('notes_seeded_v1', '1');
+    } catch {
+      // ignore
+    }
+    return;
+  }
 
   const now = Date.now();
   const dateLabel = formatDateLabel(now);
@@ -428,4 +435,9 @@ export async function ensureStarterWorkspaceLocal(): Promise<void> {
   }
 
   await setSetting('seededLocal_v1', true);
+  try {
+    localStorage.setItem('notes_seeded_v1', '1');
+  } catch {
+    // ignore
+  }
 }
