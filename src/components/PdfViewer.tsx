@@ -87,6 +87,10 @@ function loadPdfLayout(): PdfLayoutMode {
   }
 }
 
+function bucketWidth(w: number) {
+  return Math.max(240, Math.round(w / 8) * 8);
+}
+
 function fitScaleFor(availWidth: number, naturalWidth: number) {
   return Math.min(2.6, Math.max(0.15, availWidth / naturalWidth));
 }
@@ -102,38 +106,166 @@ function pickDpr(cssWidth: number, cssHeight: number, forceOne = false) {
   return Math.max(0.75, dpr);
 }
 
+type CachedBitmapSource = ImageBitmap | HTMLCanvasElement;
+
+interface CachedPageBitmap {
+  pageNumber: number;
+  width: number;
+  height: number;
+  pixels: number;
+  renderKey: string;
+  isFullRes: boolean;
+  source: CachedBitmapSource;
+}
+
+/**
+ * Pixel-budgeted LRU cache of rendered page bitmaps so scrolling back to previously
+ * viewed slides paints in <1ms and zooming/resizing shows an instant placeholder
+ * instead of a blank spinner.
+ */
+class PdfBitmapCache {
+  private entries = new Map<number, CachedPageBitmap>();
+  private totalPixels = 0;
+  private readonly maxPixels: number;
+  private readonly maxEntries: number;
+
+  constructor(maxPixels: number, maxEntries: number) {
+    this.maxPixels = maxPixels;
+    this.maxEntries = maxEntries;
+  }
+
+  get(pageNumber: number): CachedPageBitmap | undefined {
+    const entry = this.entries.get(pageNumber);
+    if (!entry) return undefined;
+    // Touch for LRU ordering
+    this.entries.delete(pageNumber);
+    this.entries.set(pageNumber, entry);
+    return entry;
+  }
+
+  set(entry: CachedPageBitmap) {
+    const prev = this.entries.get(entry.pageNumber);
+    if (prev) {
+      if (prev.source !== entry.source) this.releaseSource(prev.source);
+      this.totalPixels = Math.max(0, this.totalPixels - prev.pixels);
+      this.entries.delete(entry.pageNumber);
+    }
+    if (entry.pixels > this.maxPixels) {
+      this.releaseSource(entry.source);
+      return;
+    }
+    this.entries.set(entry.pageNumber, entry);
+    this.totalPixels += entry.pixels;
+    this.evictIfNeeded();
+  }
+
+  private evictIfNeeded() {
+    while (
+      this.entries.size > 1 &&
+      (this.totalPixels > this.maxPixels || this.entries.size > this.maxEntries)
+    ) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.entries.get(oldestKey);
+      this.entries.delete(oldestKey);
+      if (oldest) {
+        this.totalPixels = Math.max(0, this.totalPixels - oldest.pixels);
+        this.releaseSource(oldest.source);
+      }
+    }
+  }
+
+  private releaseSource(source: CachedBitmapSource) {
+    try {
+      if (typeof ImageBitmap !== 'undefined' && source instanceof ImageBitmap) {
+        source.close();
+      } else if (source instanceof HTMLCanvasElement) {
+        source.width = 0;
+        source.height = 0;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  clear() {
+    for (const entry of this.entries.values()) {
+      this.releaseSource(entry.source);
+    }
+    this.entries.clear();
+    this.totalPixels = 0;
+  }
+}
+
 interface RenderJob {
   id: number;
   pageNumber: number;
+  /** Lower number = higher priority (0: on-screen, 1: adjacent, 2: prefetch, 3: HiDPI upgrade). */
+  isUpgrade: boolean;
   cancelled: boolean;
+  preempted: boolean;
+  abortActive?: () => void;
   run: () => Promise<void>;
   resolve: () => void;
   reject: (err: unknown) => void;
 }
 
 /**
- * Limits concurrent PDF.js rasterisations and always renders the page closest
- * to the reader's current viewport first so fast scrolling feels instant.
+ * Directional, preemptive priority queue for PDF.js rasterisation:
+ * - Always renders on-screen pages first, then pages ahead in the scroll direction.
+ * - Preempts far off-screen active renders when the user jumps/scrolls to a new page
+ *   so PDF.js's single worker immediately focuses on what is actually visible.
  */
 class PdfRenderQueue {
   private queue: RenderJob[] = [];
-  private activeCount = 0;
+  private active = new Set<RenderJob>();
   private nextId = 1;
   private readonly maxConcurrent: number;
   private readonly getCurrentPage: () => number;
+  private readonly getScrollDir: () => number;
+  private readonly isVisible: (pageNumber: number) => boolean;
 
-  constructor(maxConcurrent: number, getCurrentPage: () => number) {
+  constructor(
+    maxConcurrent: number,
+    getCurrentPage: () => number,
+    getScrollDir: () => number,
+    isVisible: (pageNumber: number) => boolean
+  ) {
     this.maxConcurrent = maxConcurrent;
     this.getCurrentPage = getCurrentPage;
+    this.getScrollDir = getScrollDir;
+    this.isVisible = isVisible;
   }
 
-  enqueue(pageNumber: number, run: () => Promise<void>) {
+  private jobScore(job: RenderJob, target: number, dir: number) {
+    const dist = Math.abs(job.pageNumber - target);
+    const vis = this.isVisible(job.pageNumber);
+    const tier = vis ? (job.isUpgrade ? 2 : 0) : job.isUpgrade ? 4 : dist <= 2 ? 1 : 3;
+    const aheadBonus = dir !== 0 && (job.pageNumber - target) * dir > 0 ? -0.35 : 0;
+    return tier * 1000 + dist + aheadBonus;
+  }
+
+  enqueue(
+    pageNumber: number,
+    run: () => Promise<void>,
+    opts?: { isUpgrade?: boolean; onPreempt?: () => void }
+  ) {
     let job!: RenderJob;
     const promise = new Promise<void>((resolve, reject) => {
-      job = { id: this.nextId++, pageNumber, cancelled: false, run, resolve, reject };
+      job = {
+        id: this.nextId++,
+        pageNumber,
+        isUpgrade: Boolean(opts?.isUpgrade),
+        cancelled: false,
+        preempted: false,
+        abortActive: opts?.onPreempt,
+        run,
+        resolve,
+        reject,
+      };
     });
     this.queue.push(job);
-    this.pump();
+    this.reprioritize();
     return {
       promise,
       cancel: () => {
@@ -147,15 +279,37 @@ class PdfRenderQueue {
     };
   }
 
+  /** Re-score queued jobs and preempt far background jobs if a visible page is waiting. */
+  reprioritize() {
+    const target = this.getCurrentPage();
+    if (this.active.size >= this.maxConcurrent && this.queue.length > 0) {
+      const hasUrgent = this.queue.some(
+        (j) => !j.cancelled && !j.isUpgrade && (this.isVisible(j.pageNumber) || Math.abs(j.pageNumber - target) <= 1)
+      );
+      if (hasUrgent) {
+        for (const running of this.active) {
+          if (running.preempted || running.cancelled) continue;
+          const far = Math.abs(running.pageNumber - target) >= 3 && !this.isVisible(running.pageNumber);
+          if (far || running.isUpgrade) {
+            running.preempted = true;
+            running.abortActive?.();
+          }
+        }
+      }
+    }
+    this.pump();
+  }
+
   private pump() {
-    while (this.activeCount < this.maxConcurrent && this.queue.length > 0) {
+    while (this.active.size < this.maxConcurrent && this.queue.length > 0) {
       const target = this.getCurrentPage();
+      const dir = this.getScrollDir();
       let bestIdx = 0;
-      let bestDist = Math.abs(this.queue[0].pageNumber - target);
+      let bestScore = this.jobScore(this.queue[0], target, dir);
       for (let i = 1; i < this.queue.length; i++) {
-        const d = Math.abs(this.queue[i].pageNumber - target);
-        if (d < bestDist) {
-          bestDist = d;
+        const s = this.jobScore(this.queue[i], target, dir);
+        if (s < bestScore) {
+          bestScore = s;
           bestIdx = i;
         }
       }
@@ -164,18 +318,19 @@ class PdfRenderQueue {
         job.resolve();
         continue;
       }
-      this.activeCount += 1;
+      this.active.add(job);
       let settled = false;
       const finish = () => {
         if (settled) return;
         settled = true;
-        this.activeCount = Math.max(0, this.activeCount - 1);
+        this.active.delete(job);
         this.pump();
       };
       // Safety net so one heavy/corrupt page can never deadlock the entire viewer
       const timeoutId = window.setTimeout(() => {
         if (!settled) {
           console.warn(`[PdfRenderQueue] page ${job.pageNumber} timed out; releasing slot`);
+          job.abortActive?.();
           job.resolve();
           finish();
         }
@@ -184,10 +339,24 @@ class PdfRenderQueue {
         .run()
         .then(
           () => {
-            if (!settled) job.resolve();
+            if (!settled) {
+              if (job.preempted && !job.cancelled) {
+                job.preempted = false;
+                this.queue.push(job);
+              } else {
+                job.resolve();
+              }
+            }
           },
           (err) => {
-            if (!settled) job.reject(err);
+            if (!settled) {
+              if (job.preempted && !job.cancelled) {
+                job.preempted = false;
+                this.queue.push(job);
+              } else {
+                job.reject(err);
+              }
+            }
           }
         )
         .finally(() => {
@@ -201,11 +370,11 @@ class PdfRenderQueue {
 interface PageViewProps {
   pdfDoc: pdfjsLib.PDFDocumentProxy;
   renderQueue: PdfRenderQueue;
+  bitmapCache: PdfBitmapCache;
   pageNumber: number;
   initialActive: boolean;
   scrollRoot: HTMLElement;
   availWidth: number;
-  availHeight?: number;
   layoutMode: PdfLayoutMode;
   /** Zoom used for layout (changes instantly while zooming). */
   zoom: number;
@@ -218,6 +387,7 @@ interface PageViewProps {
   strokeWidth: number;
   annotations: AnnotationItem[];
   fileId: string;
+  onVisibilityChange: (pageNumber: number, visible: boolean) => void;
   onCommitAnnotation: (ann: AnnotationItem) => void;
   onDeleteAnnotation: (id: string) => void;
   onSelectNote: (ann: AnnotationItem) => void;
@@ -227,11 +397,11 @@ interface PageViewProps {
 const PdfPageViewInner: React.FC<PageViewProps> = ({
   pdfDoc,
   renderQueue,
+  bitmapCache,
   pageNumber,
   initialActive,
   scrollRoot,
   availWidth,
-  availHeight,
   layoutMode,
   zoom,
   renderZoom,
@@ -242,6 +412,7 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
   strokeWidth,
   annotations,
   fileId,
+  onVisibilityChange,
   onCommitAnnotation,
   onDeleteAnnotation,
   onSelectNote,
@@ -252,19 +423,22 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
   const textLayerRef = useRef<HTMLDivElement>(null);
   const inkCanvasRef = useRef<HTMLCanvasElement>(null);
   const pageProxyRef = useRef<pdfjsLib.PDFPageProxy | null>(null);
-  const hasRenderedRef = useRef(false);
+  const hasFullRenderRef = useRef(false);
   const lastRenderKeyRef = useRef('');
 
-  // Natural (scale 1) page size. Starts from page 1's size so the whole document can be laid out
+  // Natural (scale 1) page size. Starts from the anchor page's size so the whole document lays out
   // instantly without loading every page; corrected when the page itself is first loaded.
   const [natural, setNatural] = useState(defaultSize);
-  // A page is "active" while it is near the viewport. Inactive pages free their canvases & decoded RAM.
+  // A page is "active" while it is near the viewport. Inactive pages free DOM canvases while the
+  // bounded LRU bitmap cache keeps recently viewed pages ready for instant (<1ms) revisit.
   const [active, setActive] = useState(initialActive);
   const [rendered, setRendered] = useState(false);
   const [renderFailed, setRenderFailed] = useState(false);
   const [retryToken, setRetryToken] = useState(0);
 
   const isHoriz = layoutMode === 'horizontal';
+  const naturalRef = useRef(natural);
+  naturalRef.current = natural;
   // Keep vertical slide stack cleanly fitted across the full landscape width (no cramped side margins)
   const fit = fitScaleFor(availWidth, natural.w);
   const layoutScale = fit * zoom;
@@ -280,50 +454,61 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
     points: NormalizedPoint[];
   }>({ active: false, pointerId: null, points: [] });
 
-  // Activate pages near the viewport with generous hysteresis + immediate bounds check so fast
-  // scrollbar scrubbing never leaves visible pages stuck asleep on a spinner.
+  // Track exact on-screen visibility (for priority 0 rendering) plus generous prefetch/release bands.
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
     const rr = scrollRoot.getBoundingClientRect();
     const er = el.getBoundingClientRect();
-    if (er.bottom >= rr.top - 1400 && er.top <= rr.bottom + 1400) {
+    const isNowVisible = er.bottom >= rr.top && er.top <= rr.bottom;
+    onVisibilityChange(pageNumber, isNowVisible);
+    if (er.bottom >= rr.top - 1000 && er.top <= rr.bottom + 1000) {
       setActive(true);
     }
+
+    const visObserver = new IntersectionObserver(
+      (entries) => {
+        const last = entries[entries.length - 1];
+        if (last) onVisibilityChange(pageNumber, last.isIntersecting);
+      },
+      { root: scrollRoot, rootMargin: '80px 0px' }
+    );
     const nearObserver = new IntersectionObserver(
       (entries) => {
         const last = entries[entries.length - 1];
         if (last?.isIntersecting) setActive(true);
       },
-      { root: scrollRoot, rootMargin: '1400px 0px' }
+      { root: scrollRoot, rootMargin: '1000px 0px' }
     );
     const farObserver = new IntersectionObserver(
       (entries) => {
         const last = entries[entries.length - 1];
         if (last && !last.isIntersecting) setActive(false);
       },
-      { root: scrollRoot, rootMargin: '4200px 0px' }
+      { root: scrollRoot, rootMargin: '3200px 0px' }
     );
+    visObserver.observe(el);
     nearObserver.observe(el);
     farObserver.observe(el);
     return () => {
+      onVisibilityChange(pageNumber, false);
+      visObserver.disconnect();
       nearObserver.disconnect();
       farObserver.disconnect();
     };
-  }, [scrollRoot]);
+  }, [scrollRoot, pageNumber, onVisibilityChange]);
 
-  // Rasterise through the priority queue into a detached offscreen canvas, then atomically copy
-  // to the visible canvas. Prevents PDF.js "same canvas during multiple render()" collisions and
-  // ensures scrolling away and back always fetches a clean page proxy after cleanup().
+  // Fast cached blit + two-pass progressive rendering (instant 1x preview -> crisp full-DPR upgrade)
+  // through the preemptive priority queue.
   useEffect(() => {
     const canvas = pdfCanvasRef.current;
     if (!canvas) return;
 
     if (!active) {
-      if (canvas.width > 0 || hasRenderedRef.current) {
+      if (canvas.width > 0 || hasFullRenderRef.current) {
         canvas.width = 0;
         canvas.height = 0;
-        hasRenderedRef.current = false;
+        hasFullRenderRef.current = false;
         lastRenderKeyRef.current = '';
         setRendered(false);
         setRenderFailed(false);
@@ -334,29 +519,81 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
         } catch {
           // ignore
         }
-        // CRITICAL: drop cleaned-up proxy so returning to this page gets a fresh live proxy
+        // Drop cleaned-up proxy so returning to this page always gets a live proxy
         pageProxyRef.current = null;
       }
       return;
     }
 
-    const renderKey = `${Math.round(availWidth)}_${renderZoom.toFixed(2)}_${retryToken}`;
-    if (hasRenderedRef.current && lastRenderKeyRef.current === renderKey && canvas.width > 0) {
+    const wBucket = bucketWidth(availWidth);
+    const renderKey = `${wBucket}_${renderZoom.toFixed(2)}_${retryToken}`;
+
+    const blitToCanvas = (src: CachedBitmapSource, w: number, h: number) => {
+      const target = pdfCanvasRef.current;
+      const tCtx = target?.getContext('2d', { alpha: false });
+      if (!target || !tCtx) return false;
+      target.width = w;
+      target.height = h;
+      tCtx.imageSmoothingEnabled = true;
+      tCtx.imageSmoothingQuality = 'high';
+      tCtx.drawImage(src, 0, 0, w, h);
+      return true;
+    };
+
+    // Instant <1ms cache hit path!
+    const cached = bitmapCache.get(pageNumber);
+    if (cached && cached.renderKey === renderKey && cached.isFullRes && retryToken === 0) {
+      if (lastRenderKeyRef.current !== renderKey || canvas.width === 0) {
+        if (blitToCanvas(cached.source, cached.width, cached.height)) {
+          hasFullRenderRef.current = true;
+          lastRenderKeyRef.current = renderKey;
+          setRendered(true);
+          setRenderFailed(false);
+        }
+      }
       return;
+    }
+
+    if (hasFullRenderRef.current && lastRenderKeyRef.current === renderKey && canvas.width > 0) {
+      return;
+    }
+
+    // Show stale/lower-res cached bitmap immediately so the user NEVER stares at a blank spinner
+    // while the crisp version renders in the background.
+    let hasPreviewDisplayed = canvas.width > 0;
+    if (cached && canvas.width === 0) {
+      if (blitToCanvas(cached.source, cached.width, cached.height)) {
+        setRendered(true);
+        hasPreviewDisplayed = true;
+      }
     }
 
     let cancelled = false;
-    let renderTask: pdfjsLib.RenderTask | null = null;
+    let currentTask: pdfjsLib.RenderTask | null = null;
     let retryTimer = 0;
+    let upgradeHandle: { cancel: () => void } | null = null;
     setRenderFailed(false);
 
-    const drawPage = async (forceLowDpr: boolean, freshProxy = false) => {
-      if (freshProxy) {
-        pageProxyRef.current = null;
+    const cancelActiveTask = () => {
+      if (currentTask) {
+        try {
+          currentTask.cancel();
+        } catch {
+          // ignore
+        }
+        currentTask = null;
       }
+    };
+
+    const drawPass = async (
+      forceLowDpr: boolean,
+      freshProxy: boolean,
+      isFullRes: boolean
+    ): Promise<{ dpr: number; targetDpr: number } | null> => {
+      if (freshProxy) pageProxyRef.current = null;
       const page = pageProxyRef.current ?? (await pdfDoc.getPage(pageNumber));
       pageProxyRef.current = page;
-      if (cancelled) return;
+      if (cancelled) return null;
 
       const base = page.getViewport({ scale: 1 });
       setNatural((prev) =>
@@ -366,53 +603,98 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
       );
 
       const cssScale = fitScaleFor(availWidth, base.width) * renderZoom;
-      const dpr = pickDpr(base.width * cssScale, base.height * cssScale, forceLowDpr);
+      const targetDpr = pickDpr(base.width * cssScale, base.height * cssScale, false);
+      const dpr = forceLowDpr ? Math.min(1, targetDpr) : targetDpr;
       const viewport = page.getViewport({ scale: cssScale * dpr });
       const pxW = Math.max(1, Math.floor(viewport.width));
       const pxH = Math.max(1, Math.floor(viewport.height));
 
-      // Always render onto an isolated offscreen canvas so cancelled/overlapping renders never
-      // collide on the visible DOM canvas or leave a page stuck blank.
+      // Render into an isolated offscreen canvas (avoids PDF.js same-canvas collisions on cancel/zoom)
       const off = document.createElement('canvas');
       off.width = pxW;
       off.height = pxH;
+      let shouldReleaseOff = true;
       try {
-        renderTask = page.render({ canvas: off, viewport });
-        await renderTask.promise;
-        if (cancelled) return;
-        const t = pdfCanvasRef.current;
-        const tCtx = t?.getContext('2d');
-        if (!t || !tCtx) return;
-        t.width = pxW;
-        t.height = pxH;
-        tCtx.drawImage(off, 0, 0);
-      } finally {
-        off.width = 0;
-        off.height = 0;
-      }
+        currentTask = page.render({ canvas: off, viewport, intent: 'display' });
+        await currentTask.promise;
+        currentTask = null;
+        if (cancelled) return null;
 
-      hasRenderedRef.current = true;
-      lastRenderKeyRef.current = renderKey;
-      setRendered(true);
+        // Paint straight to screen first for lowest possible time-to-first-pixel
+        if (!blitToCanvas(off, pxW, pxH)) return null;
+        setRendered(true);
+        if (isFullRes) {
+          hasFullRenderRef.current = true;
+          lastRenderKeyRef.current = renderKey;
+        }
+
+        // Store in pixel-budgeted LRU cache (prefer GPU-friendly ImageBitmap)
+        if (typeof createImageBitmap === 'function') {
+          try {
+            const bitmap = await createImageBitmap(off);
+            if (!cancelled) {
+              bitmapCache.set({
+                pageNumber,
+                width: pxW,
+                height: pxH,
+                pixels: pxW * pxH,
+                renderKey,
+                isFullRes,
+                source: bitmap,
+              });
+            } else {
+              bitmap.close();
+            }
+          } catch {
+            // Fall back to keeping the canvas element in the cache
+            bitmapCache.set({
+              pageNumber,
+              width: pxW,
+              height: pxH,
+              pixels: pxW * pxH,
+              renderKey,
+              isFullRes,
+              source: off,
+            });
+            shouldReleaseOff = false;
+          }
+        } else {
+          bitmapCache.set({
+            pageNumber,
+            width: pxW,
+            height: pxH,
+            pixels: pxW * pxH,
+            renderKey,
+            isFullRes,
+            source: off,
+          });
+          shouldReleaseOff = false;
+        }
+
+        return { dpr, targetDpr };
+      } finally {
+        if (shouldReleaseOff) {
+          off.width = 0;
+          off.height = 0;
+        }
+      }
     };
 
-    const handle = renderQueue.enqueue(pageNumber, async () => {
-      if (cancelled) return;
+    const runWithRetry = async (initialLowDpr: boolean, initialFullRes: boolean) => {
       try {
-        await drawPage(false, false);
+        return await drawPass(initialLowDpr, false, initialFullRes);
       } catch (err) {
-        if (cancelled) return;
+        if (cancelled) return null;
         const name = (err as { name?: string } | null)?.name;
-        if (name === 'RenderingCancelledException') return;
-        // Retry once with a fresh page proxy at 1× DPR (fixes stale proxy & mobile GPU limits)
+        if (name === 'RenderingCancelledException') return null;
+        // Retry once with a fresh page proxy at 1x DPR (recovers stale proxy & mobile GPU caps)
         try {
-          await drawPage(true, true);
+          return await drawPass(true, true, true);
         } catch (retryErr) {
-          if (cancelled) return;
+          if (cancelled) return null;
           const retryName = (retryErr as { name?: string } | null)?.name;
-          if (retryName === 'RenderingCancelledException') return;
+          if (retryName === 'RenderingCancelledException') return null;
           console.error(`[PdfViewer] Failed rendering page ${pageNumber}:`, retryErr);
-          // One automatic soft retry after brief backoff before surfacing Tap to retry
           if (retryToken === 0) {
             retryTimer = window.setTimeout(() => {
               if (!cancelled) setRetryToken(1);
@@ -420,23 +702,59 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
           } else {
             setRenderFailed(true);
           }
+          return null;
         }
       }
-    });
+    };
+
+    // Determine whether to do a fast 1x preview pass first and then upgrade to crisp DPR.
+    const nat = naturalRef.current;
+    const approxFit = fitScaleFor(availWidth, nat.w);
+    const approxCssScale = approxFit * renderZoom;
+    const approxTargetDpr = pickDpr(nat.w * approxCssScale, nat.h * approxCssScale, false);
+    const needTwoPass = !hasPreviewDisplayed && approxTargetDpr > 1.2 && retryToken === 0;
+
+    const mainHandle = renderQueue.enqueue(
+      pageNumber,
+      async () => {
+        if (cancelled) return;
+        const res = await runWithRetry(needTwoPass, !needTwoPass);
+        if (cancelled || !res) return;
+
+        if (needTwoPass && res.targetDpr > res.dpr + 0.08) {
+          upgradeHandle = renderQueue.enqueue(
+            pageNumber,
+            async () => {
+              if (cancelled) return;
+              try {
+                await drawPass(false, false, true);
+              } catch (err) {
+                const name = (err as { name?: string } | null)?.name;
+                if (name !== 'RenderingCancelledException' && !cancelled) {
+                  // Preview is already cleanly visible; mark done so we don't spin or fail
+                  hasFullRenderRef.current = true;
+                  lastRenderKeyRef.current = renderKey;
+                }
+              }
+            },
+            { isUpgrade: true, onPreempt: cancelActiveTask }
+          );
+        } else if (!hasFullRenderRef.current) {
+          hasFullRenderRef.current = true;
+          lastRenderKeyRef.current = renderKey;
+        }
+      },
+      { isUpgrade: false, onPreempt: cancelActiveTask }
+    );
 
     return () => {
       cancelled = true;
       window.clearTimeout(retryTimer);
-      handle.cancel();
-      if (renderTask) {
-        try {
-          renderTask.cancel();
-        } catch {
-          // ignore
-        }
-      }
+      mainHandle.cancel();
+      upgradeHandle?.cancel();
+      cancelActiveTask();
     };
-  }, [pdfDoc, renderQueue, pageNumber, availWidth, renderZoom, active, retryToken]);
+  }, [pdfDoc, renderQueue, bitmapCache, pageNumber, availWidth, renderZoom, active, retryToken]);
 
   // Selectable text layer is only needed for the "Highlight" tool, so it is only built then.
   const wantText = tool === 'text-highlight';
@@ -488,7 +806,7 @@ const PdfPageViewInner: React.FC<PageViewProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [pdfDoc, pageNumber, availWidth, availHeight, isHoriz, renderZoom, active, wantText]);
+  }, [pdfDoc, pageNumber, availWidth, renderZoom, active, wantText]);
 
   const isInkInteractive =
     tool === 'pen' || tool === 'highlighter' || tool === 'eraser' || tool === 'note';
@@ -893,22 +1211,31 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [zoomMultiplier, setZoomMultiplier] = useState(1);
   const [renderZoom, setRenderZoom] = useState(1);
   const zoomRef = useRef(1);
-  const [currentPage, setCurrentPage] = useState(1);
-  const currentPageRef = useRef(1);
+  const lastPageKey = `notes-pdf-lastpage:${file.id}`;
+  const initialPage = useMemo(() => {
+    try {
+      const saved = parseInt(localStorage.getItem(lastPageKey) || '1', 10) || 1;
+      return Math.max(1, saved);
+    } catch {
+      return 1;
+    }
+  }, [lastPageKey]);
+
+  const [currentPage, setCurrentPage] = useState(initialPage);
+  const currentPageRef = useRef(initialPage);
   currentPageRef.current = currentPage;
+  const scrollDirRef = useRef(1);
+  const visiblePagesRef = useRef<Set<number>>(new Set());
+  const scrubberRef = useRef<HTMLDivElement>(null);
   const [pageInput, setPageInput] = useState<string | null>(null);
   const [availWidth, setAvailWidth] = useState(() =>
     typeof window !== 'undefined'
       ? Math.max(280, window.innerWidth - (window.innerWidth < 640 ? 12 : 32))
       : 720
   );
-  const [availHeight, setAvailHeight] = useState(() =>
-    typeof window !== 'undefined' ? Math.max(260, window.innerHeight - 165) : 640
-  );
   const [layoutMode, setLayoutMode] = useState<PdfLayoutMode>(loadPdfLayout);
   const isHorizontal = layoutMode === 'horizontal';
   const [chromeVisible, setChromeVisible] = useState(() => loadPdfLayout() !== 'horizontal');
-  const [scrollFrac, setScrollFrac] = useState(0);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const layoutModeRef = useRef<PdfLayoutMode>(layoutMode);
   layoutModeRef.current = layoutMode;
@@ -921,21 +1248,37 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
   const [exporting, setExporting] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const lastPageKey = `notes-pdf-lastpage:${file.id}`;
-  const initialPage = useMemo(() => {
-    try {
-      const saved = parseInt(localStorage.getItem(lastPageKey) || '1', 10) || 1;
-      return Math.max(1, saved);
-    } catch {
-      return 1;
-    }
-  }, [lastPageKey]);
-
   const renderQueue = useMemo(
-    () => new PdfRenderQueue(isMobileViewport() ? 2 : 3, () => currentPageRef.current),
+    () =>
+      new PdfRenderQueue(
+        2,
+        () => currentPageRef.current,
+        () => scrollDirRef.current,
+        (p) => visiblePagesRef.current.has(p)
+      ),
     // Recreate queue per loaded document so cancelled/stale jobs never carry across files
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [pdfDoc]
+  );
+
+  const bitmapCache = useMemo(
+    () =>
+      new PdfBitmapCache(
+        isMobileViewport() ? 22_000_000 : 48_000_000,
+        isMobileViewport() ? 18 : 30
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [pdfDoc]
+  );
+
+  useEffect(() => () => bitmapCache.clear(), [bitmapCache]);
+
+  const handleVisibilityChange = useCallback(
+    (pageNumber: number, visible: boolean) => {
+      if (visible) visiblePagesRef.current.add(pageNumber);
+      else visiblePagesRef.current.delete(pageNumber);
+    },
+    []
   );
 
   // Margin note modal state
@@ -982,9 +1325,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       const horizontalPadding = horiz ? (window.innerWidth < 640 ? 8 : 110) : window.innerWidth < 640 ? 12 : 48;
       const cap = horiz ? 1600 : 1040;
       const w = Math.min(cap, Math.max(280, el.clientWidth - horizontalPadding));
-      const h = Math.max(240, el.clientHeight - 48);
-      setAvailWidth((prev) => (Math.abs(prev - w) < 4 ? prev : w));
-      setAvailHeight((prev) => (Math.abs(prev - h) < 4 ? prev : h));
+      setAvailWidth((prev) => (Math.abs(prev - w) < 6 ? prev : w));
     };
     updateSize();
     const ro = new ResizeObserver(updateSize);
@@ -992,14 +1333,25 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     return () => ro.disconnect();
   }, [scrollRoot, isHorizontal]);
 
-  // Load the document. Only page 1 is touched up front (for the placeholder size); the rest load on demand.
+  // Load the document with PDF.js hardware acceleration + WASM image decoding.
+  // Fetches the user's saved resume page first so reopening a long PDF renders the right slide first.
   useEffect(() => {
     let cancelled = false;
     setLoadError(null);
     setPdfDoc(null);
+    visiblePagesRef.current.clear();
+    const mobile = isMobileViewport();
     const loadingTask = pdfjsLib.getDocument({
       data: new Uint8Array(pdfBuffer.slice(0)),
       enableXfa: false,
+      enableHWA: true,
+      useWasm: true,
+      useSystemFonts: true,
+      fontExtraProperties: false,
+      isOffscreenCanvasSupported: typeof OffscreenCanvas !== 'undefined',
+      isImageDecoderSupported: typeof ImageDecoder !== 'undefined',
+      canvasMaxAreaInBytes: mobile ? 16 * 1024 * 1024 : 64 * 1024 * 1024,
+      maxImageSize: mobile ? 16_777_216 : -1,
     });
     (async () => {
       try {
@@ -1008,9 +1360,12 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
           void loadingTask.destroy();
           return;
         }
-        const first = await doc.getPage(1);
+        const anchorNum = Math.min(doc.numPages, Math.max(1, initialPage));
+        const anchorPage = await doc.getPage(anchorNum);
         if (cancelled) return;
-        const vp = first.getViewport({ scale: 1 });
+        const vp = anchorPage.getViewport({ scale: 1 });
+        currentPageRef.current = anchorNum;
+        setCurrentPage(anchorNum);
         setDefaultSize({ w: vp.width, h: vp.height });
         setNumPages(doc.numPages);
         setPdfDoc(doc);
@@ -1025,7 +1380,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       cancelled = true;
       void loadingTask.destroy();
     };
-  }, [pdfBuffer]);
+  }, [pdfBuffer, initialPage]);
 
   // Debounce rasterisation while the user is zooming; layout still follows the zoom instantly
   useEffect(() => {
@@ -1120,30 +1475,49 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   }, [zoomMultiplier]);
 
-  // Page indicator + remember reading position + update right-edge scrubber thumb
+  // Page indicator + scroll direction + ref-based scrubber thumb update (zero React re-render per scroll frame!)
   const scrollRafRef = useRef(0);
   const saveTimerRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
+  const updateScrubberPosition = useCallback((frac: number) => {
+    const el = scrubberRef.current;
+    if (!el || layoutModeRef.current !== 'horizontal') return;
+    const clamped = Math.min(1, Math.max(0, frac));
+    const topPx = Math.min(window.innerHeight - 80, Math.max(72, 76 + clamped * (window.innerHeight - 152)));
+    el.style.top = `${topPx}px`;
+  }, []);
+
   const handleScroll = useCallback(() => {
     if (scrollRafRef.current) return;
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = 0;
       const root = viewportRef.current;
       if (!root) return;
+      const st = root.scrollTop;
+      if (Math.abs(st - lastScrollTopRef.current) > 2) {
+        scrollDirRef.current = st > lastScrollTopRef.current ? 1 : -1;
+        lastScrollTopRef.current = st;
+      }
+      const maxScroll = Math.max(1, root.scrollHeight - root.clientHeight);
+      updateScrubberPosition(st / maxScroll);
+
       const rr = root.getBoundingClientRect();
       const page = findPageIndexAtClientY(rr.top + Math.min(root.clientHeight * 0.35, 220)) + 1;
-      setCurrentPage(page);
-      const maxScroll = Math.max(1, root.scrollHeight - root.clientHeight);
-      setScrollFrac(Math.min(1, Math.max(0, root.scrollTop / maxScroll)));
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        try {
-          localStorage.setItem(lastPageKey, String(page));
-        } catch {
-          // storage unavailable
-        }
-      }, 500);
+      if (page !== currentPageRef.current) {
+        currentPageRef.current = page;
+        setCurrentPage(page);
+        renderQueue.reprioritize();
+        window.clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = window.setTimeout(() => {
+          try {
+            localStorage.setItem(lastPageKey, String(page));
+          } catch {
+            // storage unavailable
+          }
+        }, 450);
+      }
     });
-  }, [findPageIndexAtClientY, lastPageKey]);
+  }, [findPageIndexAtClientY, lastPageKey, renderQueue, updateScrubberPosition]);
 
   useEffect(
     () => () => {
@@ -1219,17 +1593,20 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     });
   }, [enterLandscapeLock, exitLandscapeLock, goToPage]);
 
-  // Right-edge draggable scroll handle (just like screenshot)
-  const handleScrubPointer = useCallback((clientY: number) => {
-    const root = viewportRef.current;
-    if (!root) return;
-    const trackTop = 76;
-    const trackBottom = window.innerHeight - 76;
-    const frac = Math.min(1, Math.max(0, (clientY - trackTop) / Math.max(1, trackBottom - trackTop)));
-    setScrollFrac(frac);
-    const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
-    root.scrollTop = frac * maxScroll;
-  }, []);
+  // Right-edge draggable scroll handle (updates DOM directly for 60fps scrubbing)
+  const handleScrubPointer = useCallback(
+    (clientY: number) => {
+      const root = viewportRef.current;
+      if (!root) return;
+      const trackTop = 76;
+      const trackBottom = window.innerHeight - 76;
+      const frac = Math.min(1, Math.max(0, (clientY - trackTop) / Math.max(1, trackBottom - trackTop)));
+      updateScrubberPosition(frac);
+      const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+      root.scrollTop = frac * maxScroll;
+    },
+    [updateScrubberPosition]
+  );
 
   // Resume where the reader left off (once per opened document)
   useLayoutEffect(() => {
@@ -1242,9 +1619,13 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
     if (saved > 1 && saved <= pdfDoc.numPages) {
       goToPage(saved);
+      currentPageRef.current = saved;
       setCurrentPage(saved);
+      const maxScroll = Math.max(1, scrollRoot.scrollHeight - scrollRoot.clientHeight);
+      updateScrubberPosition(scrollRoot.scrollTop / maxScroll);
+      renderQueue.reprioritize();
     }
-  }, [pdfDoc, scrollRoot]);
+  }, [pdfDoc, scrollRoot, goToPage, lastPageKey, updateScrubberPosition, renderQueue]);
 
   // Real, silky 60fps two-finger pinch-to-zoom with midpoint pan + zero-snap flushSync commit
   const canGesture = tool === 'hand';
@@ -1379,7 +1760,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     }
   };
 
-  // Lets the study buddy "see" the page being read (cached per page for instant follow-up questions)
+  // Lets the study buddy "see" the page being read (reuses cached bitmap when available for instant response)
   const pageCtxCacheRef = useRef<Map<string, string>>(new Map());
   const getPageContext = useCallback(async (): Promise<PageContext | null> => {
     if (!pdfDoc) return null;
@@ -1388,18 +1769,30 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
     const cached = pageCtxCacheRef.current.get(cacheKey);
     if (cached) return { imageB64: cached, pageNumber };
 
-    const page = await pdfDoc.getPage(pageNumber);
-    const base = page.getViewport({ scale: 1 });
-    const viewport = page.getViewport({ scale: Math.min(1.6, 768 / base.width) });
     const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.floor(viewport.width));
-    canvas.height = Math.max(1, Math.floor(viewport.height));
     try {
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return null;
-      ctx.fillStyle = '#ffffff';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      await page.render({ canvas, viewport }).promise;
+      const bm = bitmapCache.get(pageNumber);
+      if (bm && bm.width > 0 && bm.height > 0) {
+        const scale = Math.min(1, 768 / bm.width);
+        canvas.width = Math.max(1, Math.floor(bm.width * scale));
+        canvas.height = Math.max(1, Math.floor(bm.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(bm.source, 0, 0, canvas.width, canvas.height);
+      } else {
+        const page = await pdfDoc.getPage(pageNumber);
+        const base = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale: Math.min(1.6, 768 / base.width) });
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        await page.render({ canvas, viewport, intent: 'display' }).promise;
+      }
       const dataUrl = canvas.toDataURL('image/jpeg', 0.62);
       const imageB64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
       // Keep only a few recent pages in memory
@@ -1413,7 +1806,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       canvas.width = 0;
       canvas.height = 0;
     }
-  }, [pdfDoc, file.id]);
+  }, [pdfDoc, file.id, bitmapCache]);
 
   const handleCommitAnnotation = useCallback(async (ann: AnnotationItem) => {
     setUndoStack((prev) => [...prev.slice(-24), ann]);
@@ -1618,11 +2011,11 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 key={pageNum}
                 pdfDoc={pdfDoc}
                 renderQueue={renderQueue}
+                bitmapCache={bitmapCache}
                 pageNumber={pageNum}
                 initialActive={Math.abs(pageNum - Math.min(numPages, initialPage)) <= 2}
                 scrollRoot={scrollRoot}
                 availWidth={availWidth}
-                availHeight={availHeight}
                 layoutMode={layoutMode}
                 zoom={zoomMultiplier}
                 renderZoom={renderZoom}
@@ -1633,6 +2026,7 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
                 strokeWidth={strokeWidth}
                 annotations={annotationsByPage.get(pageNum) ?? EMPTY_ANNOTATIONS}
                 fileId={file.id}
+                onVisibilityChange={handleVisibilityChange}
                 onCommitAnnotation={handleCommitAnnotation}
                 onDeleteAnnotation={handleDeleteFromPage}
                 onSelectNote={handleSelectNote}
@@ -1646,11 +2040,10 @@ export const PdfViewer: React.FC<PdfViewerProps> = ({
       {/* Screenshot-style right-edge page pill (4/44) + draggable up/down scroll handle */}
       {pdfDoc && numPages > 1 && (
         <div
+          ref={scrubberRef}
           className="fixed right-0 z-30 flex items-center gap-2 select-none"
           style={{
-            top: isHorizontal
-              ? `${Math.min(window.innerHeight - 80, Math.max(72, 76 + scrollFrac * (window.innerHeight - 152)))}px`
-              : '72px',
+            top: isHorizontal ? '76px' : '72px',
             transform: isHorizontal ? 'translateY(-50%)' : 'none',
           }}
         >
